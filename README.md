@@ -77,6 +77,7 @@ default.
 | [Installation](docs/installation.md) | Addon directories, setup screenshots, running from source |
 | [Windows installer](docs/windows-installer.md) | One-click Windows setup, Claude Desktop (installer option or .mcpb extension), Claude Code, building the artifacts |
 | [Configuration](docs/configuration.md) | Auto-start, text feedback, remote connections, HTTP transport |
+| [Restricted mode](docs/restricted-mode.md) | Opt-in typed CAD operations, document scope, and disabled Python tools |
 | [Docker](docs/docker.md) | Running the MCP server in a container, client setup, networking |
 | [Tools](docs/tools.md) | Available tools, screenshots, FEM analysis |
 | [Code execution](docs/execution.md) | GUI execution, background jobs, headless scripts, timeout troubleshooting |
