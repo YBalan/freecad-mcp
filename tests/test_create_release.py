@@ -439,14 +439,19 @@ def test_replace_deletes_only_after_a_successful_build_and_just_before_creating(
     assert flow.steps == []
 
 
-def test_off_the_default_branch_the_release_is_not_marked_latest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_the_branch_does_not_stop_a_release_from_becoming_latest(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     flow = Flow(monkeypatch, tmp_path, branch="installer", default="main")
+    # No Latest flag at all: GitHub marks the newest published release, as it does on the default branch.
     assert release.main(["--mode", "publish"]) == 0
-    assert "--latest=false" in flow.created[0]
+    assert not [part for part in flow.created[0] if part.startswith("--latest")]
 
     flow.calls.clear()
     assert release.main(["--mode", "publish", "--latest"]) == 0
     assert "--latest" in flow.created[0] and "--latest=false" not in flow.created[0]
+
+    flow.calls.clear()
+    assert release.main(["--mode", "publish", "--no-latest"]) == 0
+    assert "--latest=false" in flow.created[0]
 
 
 def test_dry_run_with_a_bump_changes_nothing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

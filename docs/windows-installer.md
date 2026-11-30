@@ -226,10 +226,12 @@ changes the files behind an existing version number.
 **Branches.** You can release from any branch; nothing here touches the default
 branch. The tag points at the commit you have checked out, a version bump is
 committed to and pushed from your current branch (never forced, and refused if the
-branch is behind its upstream or HEAD is detached), and a release made from any
-other branch is not marked **Latest**, so an unmerged build does not take over the
-repository's latest-release link (`--latest` overrides this). `--dry-run` prints the
-branch, the version change and what would be deleted.
+branch is behind its upstream or HEAD is detached). The branch does not affect the
+**Latest** mark: GitHub marks the newest published release as Latest whichever branch
+it came from, so a build from an unmerged branch becomes the repository's
+latest-release link. `--no-latest` keeps a release from taking the mark and `--latest`
+forces it. A draft is marked when you publish it. `--dry-run` prints the branch, the
+version change and what would be deleted.
 
 The pytest suite checks that the bundle manifest lists exactly the registered tools
 and that the bundle's entry point ignores unset settings.

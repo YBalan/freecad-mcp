@@ -397,7 +397,7 @@ def describe(plan: Plan, repo: str, branch: str, default: str, mode: str, latest
     else:
         print(f"Version    : {plan.version}")
     print(f"Tag        : {plan.tag}")
-    note = "" if latest is not False else "   (not marked as Latest: this is not the default branch)"
+    note = "" if latest is not False else "   (not marked as Latest: --no-latest)"
     print(f"Mode       : {mode}{note}")
     if plan.replace is not None:
         kind = "published" if plan.replace.published else "draft"
@@ -415,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-build", action="store_true", help="use the files already in dist/ instead of building them")
     parser.add_argument(
         "--latest", action=argparse.BooleanOptionalAction, default=None,
-        help="mark the release as Latest (default: only when released from the default branch)",
+        help="force the Latest mark on (--latest) or off (--no-latest); default: GitHub marks the newest published release, on any branch",
     )
     parser.add_argument("--dry-run", action="store_true", help="run all checks and print the plan, change nothing")
     parser.add_argument("--allow-dirty", action="store_true", help="skip the clean working tree check")
@@ -434,8 +434,9 @@ def main(argv: list[str] | None = None) -> int:
         if plan.bump and args.no_build:
             raise ReleaseError("--no-build cannot be combined with a version bump: the files must be built for the new version.")
         repo = repo_name(gh)
-        # Off the default branch a release must not take over "Latest" unless asked to.
-        latest = args.latest if args.latest is not None else (None if (not default or branch == default) else False)
+        # The branch does not matter: unless --latest/--no-latest says otherwise GitHub decides, and
+        # it marks the newest published (non-draft, non-prerelease) release as Latest.
+        latest = args.latest
         upstream, _ = upstream_and_behind() if plan.bump else ("", 0)
 
         if plan.bump:
