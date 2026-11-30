@@ -70,8 +70,10 @@ close Claude and any terminal running `freecad-mcp`, then click **Back** and **N
 
 ### Claude Desktop
 
-Setup adds a `freecad` entry to Claude Desktop's `claude_desktop_config.json` (the
-file behind **Settings → Developer → Edit Config**). The entry starts the installed
+Setup adds an entry to Claude Desktop's `claude_desktop_config.json` (the file behind
+**Settings → Developer → Edit Config**), named after the installed version so that
+Claude Desktop's server list shows what you run: `freecad_0_1_33_1` for version
+`0.1.33.1` (MCP server names cannot contain dots). The entry starts the installed
 `freecad-mcp.exe`, with `--freecadcmd` when FreeCAD was found, so Claude Desktop
 runs it as an ordinary MCP server. Setup:
 
@@ -82,8 +84,17 @@ runs it as an ordinary MCP server. Setup:
   wins;
 - keeps every other setting as it is and saves a copy of the file to
   `%LOCALAPPDATA%\FreeCAD MCP\backup` before changing it;
-- never touches a file it cannot parse, and never overwrites an existing `freecad`
-  entry (for example one with a custom host or token).
+- never touches a file it cannot parse, and leaves a `freecad` or `freecad_<version>`
+  entry that runs something else alone (for example one with a custom host or token):
+  it does not add a second FreeCAD server next to it.
+
+**Installing a newer version** renames the entry Setup made earlier (`freecad` or
+`freecad_<older version>`) to the new name, so there is still one FreeCAD server, and
+keeps its settings: arguments you added, such as `--host`, and any `env`. Reinstalling the
+same version changes nothing. Claude Desktop identifies tools by their server's name, so
+a tool you set to "Always allow" may ask for permission again after an update.
+Claude Code is different: its server is always called `freecad`, so its tool names and
+permissions do not change between versions.
 
 Quit Claude Desktop completely (tray icon, **Quit**) and open it again; it reads the
 file only at startup. If Claude Desktop is installed but has never been started it
@@ -121,7 +132,8 @@ shows this error is older than that fix. Installing by hand also works: run
 
 Uninstall from **Settings → Apps**. It removes the app folder, the addon copy,
 the `freecad-mcp` uv tool and the Claude Desktop and Claude Code entries it
-created (an entry pointing somewhere else is yours and stays). uv, Python and
+created, whatever version they are named after (an entry pointing somewhere else is
+yours and stays). uv, Python and
 FreeCAD are shared tools and stay installed, and the backups in
 `%LOCALAPPDATA%\FreeCAD MCP\backup` are kept. The setup log is
 `%LOCALAPPDATA%\FreeCAD MCP\logs\setup.log`; run the installer with `/LOG=<file>`
@@ -194,9 +206,9 @@ commit, because GitHub can only tag a commit it has. Then run the **Create GitHu
 release** task, which asks for the mode and the version, or:
 
 ```powershell
-uv run python scripts/create_release.py                        # draft; a new patch version if the tag is taken
+uv run python scripts/create_release.py                        # draft; a new revision if the tag is taken
 uv run python scripts/create_release.py --mode publish         # publish immediately
-uv run python scripts/create_release.py --release-as minor     # bump the minor version first
+uv run python scripts/create_release.py --release-as next      # take the next revision first
 uv run python scripts/create_release.py --release-as replace   # delete and recreate the current release
 uv run python scripts/create_release.py --dry-run              # run every check, change nothing
 ```
@@ -207,20 +219,30 @@ the released version; pass `--no-build` to attach files you built earlier with
 `build_installers.py` (and its `--validate` or `--iscc` options). The release notes
 list both downloads with SHA-256 checksums, since the files are not code-signed.
 
+**The version** is upstream's version with this fork's revision added at the end:
+`0.1.33.2` is upstream `0.1.33`, revision 2. The first three numbers come from
+`addon/FreeCADMCP/package.xml`, which belongs to upstream and is never edited here;
+the revision is kept in `installer/VERSION`, a file only this fork has. The build
+stamps the full version into copies made at build time, so the wheel, the bundled
+addon, the bundle and the installer all carry it. To see what you are running: `uv tool list`
+shows the server (`freecad-mcp v0.1.33.2`), the `get_rpc_status` tool reports the addon's
+`addon_version`, and Settings → Apps shows the installer. The tag is `v0.1.33.2`. When a merge
+brings in a new upstream version, the revision starts again at 1 (`0.1.34.1`) and the
+release records that in `installer/VERSION` for you.
+
 `--release-as` decides which version is released:
 
 | Value | What happens |
 | --- | --- |
-| `auto` (default) | The current version if its tag is free, otherwise the next free patch version. |
+| `auto` (default) | The current version if its tag is free, otherwise the next free revision. |
 | `current` | The current version only; fails if its tag or release already exists. |
-| `patch`, `minor`, `major` | Bump first: `package.xml` and `server.json` are updated, committed as `chore: release v<version>` (only those two files) and pushed, then the release is built and created. |
+| `next` | Take the next revision first: `installer/VERSION` is updated, committed as `chore: release v<version>` (only that file) and pushed, then the release is built and created. |
 | `replace` | Deletes the existing release and its tag, then creates it again. The old release is deleted only after the new files have built. |
 
-The version lives in `addon/FreeCADMCP/package.xml`, as before
-([`bump_version.py`](installation.md#update-the-release-version) still works on its
-own). Anything that commits, pushes or deletes asks first; deleting a *published*
+There is no `patch`, `minor` or `major`: those numbers are upstream's to change.
+Anything that commits, pushes or deletes asks first; deleting a *published*
 release makes you type its tag. Pass `--yes` for an unattended run. Prefer a new
-version over `replace` for anything people may have downloaded, since `replace`
+revision over `replace` for anything people may have downloaded, since `replace`
 changes the files behind an existing version number.
 
 **Branches.** You can release from any branch; nothing here touches the default
@@ -232,6 +254,32 @@ it came from, so a build from an unmerged branch becomes the repository's
 latest-release link. `--no-latest` keeps a release from taking the mark and `--latest`
 forces it. A draft is marked when you publish it. `--dry-run` prints the branch, the
 version change and what would be deleted.
+
+### Staying in sync with upstream
+
+This fork is built so that merging the original repository
+([neka-nat/freecad-mcp](https://github.com/neka-nat/freecad-mcp)) never conflicts.
+A conflict can only happen in a file both sides changed, so the rule is: **the fork adds
+files and does not edit upstream's.** Everything of the installer lives in files
+upstream does not have (`installer/`, `scripts/build_installers.py`,
+`scripts/create_release.py`, `docs/windows-installer.md`, `.vscode/tasks.json` and
+their tests). In particular this fork does not edit `addon/FreeCADMCP/package.xml` or
+`server.json`, the files upstream changes for every release, and it does not edit the
+README, `docs/installation.md` or `.gitignore`. Keep it that way: if a change needs an
+edit to an upstream file, look for a way to put it in a fork-only file first.
+
+```powershell
+git remote add upstream https://github.com/neka-nat/freecad-mcp.git   # once
+git config remote.upstream.tagOpt --no-tags    # upstream's tags (v0.1.34 ...) are not yours
+git fetch upstream
+git switch main
+git merge upstream/main
+git push origin main
+```
+
+The merge has nothing to conflict with, so Git completes it without a prompt (or
+GitHub's **Sync fork** button does the same). Then release as usual: with a new
+upstream version the revision restarts at 1.
 
 The pytest suite checks that the bundle manifest lists exactly the registered tools
 and that the bundle's entry point ignores unset settings.

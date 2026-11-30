@@ -23,6 +23,7 @@ MANIFEST = BUNDLE / "manifest.json"
 ENTRY = BUNDLE / "src" / "server.py"
 HELPER = ROOT / "installer" / "windows" / "freecad-mcp-setup.ps1"
 INNO = ROOT / "installer" / "windows" / "FreeCADMCP.iss"
+VERSION_FILE = ROOT / "installer" / "VERSION"
 
 
 def load(name: str, path: Path):
@@ -77,12 +78,12 @@ def test_manifest_user_config_is_wired_to_the_entry_point() -> None:
 
 
 def test_stage_and_archive_are_versioned_and_deterministic(tmp_path: Path) -> None:
-    wheel = tmp_path / "freecad_mcp-9.8.7-py3-none-any.whl"
+    wheel = tmp_path / "freecad_mcp-9.8.7.2-py3-none-any.whl"
     wheel.write_bytes(b"not a real wheel")
     outputs = []
     for name in ("a", "b"):
         stage = tmp_path / f"stage-{name}"
-        build.stage_mcpb(stage, wheel, "9.8.7")
+        build.stage_mcpb(stage, wheel, "9.8.7.2")
         output = tmp_path / f"{name}.mcpb"
         build.write_archive(stage, output)
         outputs.append(output)
@@ -95,28 +96,82 @@ def test_stage_and_archive_are_versioned_and_deterministic(tmp_path: Path) -> No
         assert set(names) == {"manifest.json", "LICENSE", "pyproject.toml", "src/server.py", f"server/{wheel.name}"}
         stamped = json.loads(archive.read("manifest.json"))
         project = tomllib.loads(archive.read("pyproject.toml").decode("utf-8"))
-    assert stamped["version"] == "9.8.7"
+    assert stamped["version"] == "9.8.7.2"
     assert {k: v for k, v in stamped.items() if k != "version"} == {k: v for k, v in manifest().items() if k != "version"}
     # The bundle project installs the wheel that ships inside it, not whatever is on PyPI.
-    assert project["project"]["version"] == "9.8.7"
+    assert project["project"]["version"] == "9.8.7.2"
     assert project["project"]["dependencies"] == ["freecad-mcp"]
     assert project["tool"]["uv"]["sources"]["freecad-mcp"] == {"path": f"server/{wheel.name}"}
     assert project["project"]["requires-python"] == ">=3.12"
 
 
 def test_staging_rejects_a_wheel_of_another_version(tmp_path: Path) -> None:
-    wheel = tmp_path / "freecad_mcp-1.0.0-py3-none-any.whl"
+    wheel = tmp_path / "freecad_mcp-1.0.0.1-py3-none-any.whl"
     wheel.write_bytes(b"x")
-    with pytest.raises(build.BuildError, match="freecad_mcp-2.0.0"):
-        build.stage_mcpb(tmp_path / "stage", wheel, "2.0.0")
+    with pytest.raises(build.BuildError, match=r"freecad_mcp-2\.0\.0\.1"):
+        build.stage_mcpb(tmp_path / "stage", wheel, "2.0.0.1")
 
 
-def test_build_script_reads_the_single_release_version() -> None:
+def test_release_version_is_upstreams_version_plus_the_forks_revision(tmp_path: Path) -> None:
+    # Upstream edits package.xml and server.json; this fork keeps its revision in installer/VERSION so
+    # merging upstream never conflicts with a release.
     assert re.fullmatch(r"\d+\.\d+\.\d+", build.package_version())
-    # No second version literal: the bundle files are stamped at build time.
+    assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", build.stored_release_version())
+    assert build.release_version().startswith(build.package_version() + ".")
+    assert VERSION_FILE.parent == INNO.parent.parent  # installer/, which only this fork has
+
+    version = tmp_path / "VERSION"
+    version.write_text("0.1.33.4\n", encoding="utf-8")
+    assert build.release_version(version, upstream="0.1.33") == "0.1.33.4"
+    # Upstream moved on (a merge changed package.xml): the revision starts again at 1.
+    assert build.release_version(version, upstream="0.1.34") == "0.1.34.1"
+    # A revision of an older release is not mistaken for the current one ("0.1.3" is not "0.1.33").
+    assert build.release_version(version, upstream="0.1.3") == "0.1.3.1"
+
+    for bad in ("", "1.2", "1.2.3", "v1.2.3.4", "1.2.3.4-rc1"):
+        version.write_text(bad, encoding="utf-8")
+        with pytest.raises(build.BuildError, match="must contain a version"):
+            build.stored_release_version(version)
+    with pytest.raises(build.BuildError, match="Cannot read the release version"):
+        build.stored_release_version(tmp_path / "missing")
+
+
+def test_the_release_version_is_stamped_into_copies_and_never_into_the_tracked_files(tmp_path: Path) -> None:
+    tracked = (ROOT / "addon" / "FreeCADMCP" / "package.xml").read_text(encoding="utf-8")
+    stamped = build.stamped_package_xml("7.8.9.3")
+    assert "<version>7.8.9.3</version>" in stamped and stamped.count("<version>") == 1
+    assert stamped.replace("7.8.9.3", build.package_version()) == tracked  # nothing else changes
+
+    wheel_source = tmp_path / "wheel-source"
+    build.stage_wheel_source(wheel_source, "7.8.9.3")
+    # hatchling reads the wheel's version from this file, so the wheel (and the server) report 7.8.9.3.
+    assert "<version>7.8.9.3</version>" in (wheel_source / "addon" / "FreeCADMCP" / "package.xml").read_text(encoding="utf-8")
+    assert (wheel_source / "src" / "freecad_mcp" / "server.py").is_file()
+    assert {path.name for path in wheel_source.iterdir()} == {"src", "addon", "pyproject.toml", "README.md", "LICENSE"}
+    assert not list(wheel_source.rglob("__pycache__"))
+
+    addon = tmp_path / "addon"
+    build.stage_addon(addon, "7.8.9.3")
+    assert "<version>7.8.9.3</version>" in (addon / "package.xml").read_text(encoding="utf-8")
+    assert (addon / "rpc_server" / "rpc_server.py").is_file()  # the whole addon, not just package.xml
+    assert not list(addon.rglob("__pycache__"))
+
+    # The real, tracked file still says upstream's version.
+    assert (ROOT / "addon" / "FreeCADMCP" / "package.xml").read_text(encoding="utf-8") == tracked
+
+
+def test_build_script_keeps_no_version_literal() -> None:
+    # No version literal in the bundle files: they are stamped at build time.
     assert manifest()["version"] == "0.0.0"
-    assert "AppVersion={#AppVersion}" in INNO.read_text(encoding="utf-8")
-    assert "@VERSION@" not in build.stamped_pyproject("1.2.3")
+    inno = INNO.read_text(encoding="utf-8")
+    assert "AppVersion={#AppVersion}" in inno
+    # A four-part version is already the file version Windows wants; adding ".0" would make five parts.
+    assert re.search(r"^VersionInfoVersion=\{#AppVersion\}$", inno, re.MULTILINE)
+    # The installer ships the addon from the staging folder, where its package.xml carries the release version.
+    assert '"{#StageDir}\\addon\\FreeCADMCP\\*"' in inno
+    stamped = build.stamped_pyproject("1.2.3.4")
+    assert "@VERSION@" not in stamped
+    assert 'version = "1.2.3.4"' in stamped and "freecad_mcp-1.2.3.4-py3-none-any.whl" in stamped
 
 
 def test_missing_inno_setup_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -424,6 +479,82 @@ def test_desktop_registration_creates_what_is_missing(helper: Helper, existing: 
     data = read_settings(config)
     assert data.pop("mcpServers") == {"freecad": {"command": str(helper.server)}}
     assert data == others
+
+
+@windows_powershell
+def test_desktop_entry_is_named_after_the_version(helper: Helper) -> None:
+    config = write_settings(helper.root / "claude_desktop_config.json", SETTINGS)
+    code, result = helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.1", "-FreeCADCmd", FREECADCMD)
+    assert (code, result["claude_desktop_registered"], result["claude_desktop_server"]) == (0, "added", "freecad_0_1_33_1")
+    after = read_settings(config)
+    assert after["mcpServers"].pop("freecad_0_1_33_1") == {"command": str(helper.server), "args": ["--freecadcmd", FREECADCMD]}
+    assert after == SETTINGS  # no plain 'freecad' entry, nothing else changed
+
+    # Running the same version again changes nothing.
+    before = config.read_bytes()
+    assert helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.1")[1]["claude_desktop_registered"] == "existing"
+    assert config.read_bytes() == before
+
+
+@windows_powershell
+def test_installing_a_new_version_renames_our_entry_and_keeps_its_settings(helper: Helper) -> None:
+    config = write_settings(helper.root / "claude_desktop_config.json", SETTINGS)
+    helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.1", "-FreeCADCmd", FREECADCMD)
+    # The user added their own arguments and an environment variable to the entry Setup made.
+    data = read_settings(config)
+    mine = {"command": str(helper.server), "args": ["--host", "10.0.0.5", "--freecadcmd", FREECADCMD], "env": {"T": "x"}}
+    data["mcpServers"]["freecad_0_1_33_1"] = mine
+    write_settings(config, data)
+
+    code, result = helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.2", "-FreeCADCmd", "C:\\other\\FreeCADCmd.exe")
+    assert (code, result["claude_desktop_registered"]) == (0, "renamed")
+    assert (result["claude_desktop_server"], result["claude_desktop_previous"]) == ("freecad_0_1_33_2", "freecad_0_1_33_1")
+    servers = read_settings(config)["mcpServers"]
+    # One entry, not one per version, with the user's settings untouched (the new -FreeCADCmd is not forced onto it).
+    assert [name for name in servers if name.startswith("freecad")] == ["freecad_0_1_33_2"]
+    assert servers["freecad_0_1_33_2"] == mine
+    assert servers["other"] == SETTINGS["mcpServers"]["other"]
+    assert [read_settings(path)["mcpServers"].get("freecad_0_1_33_1") for path in helper.backup_files()][-1] == mine  # the old file is backed up
+
+
+@windows_powershell
+def test_the_unversioned_entry_from_an_older_setup_is_renamed_too(helper: Helper) -> None:
+    old = {"command": str(helper.server), "args": ["--freecadcmd", FREECADCMD]}
+    config = write_settings(helper.root / "claude_desktop_config.json", {"mcpServers": {"freecad": old}})
+    code, result = helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.1")
+    assert (code, result["claude_desktop_registered"], result["claude_desktop_previous"]) == (0, "renamed", "freecad")
+    assert read_settings(config) == {"mcpServers": {"freecad_0_1_33_1": old}}
+
+
+@windows_powershell
+@pytest.mark.parametrize("name", ["freecad", "freecad_0_1_30_0"])
+def test_a_freecad_server_the_user_configured_is_never_duplicated_or_renamed(helper: Helper, name: str) -> None:
+    theirs = {"mcpServers": {name: {"command": "uvx", "args": ["freecad-mcp", "--host", "10.0.0.5"]}}}
+    config = write_settings(helper.root / "claude_desktop_config.json", theirs)
+    before = config.read_bytes()
+    code, result = helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.1")
+    assert (code, result["claude_desktop_registered"], result["claude_desktop_server"]) == (0, "existing", name)
+    assert config.read_bytes() == before
+    assert helper.backup_files() == []
+
+
+@windows_powershell
+def test_a_version_that_is_not_a_number_is_refused_before_anything_is_written(helper: Helper) -> None:
+    config = write_settings(helper.root / "claude_desktop_config.json", SETTINGS)
+    before = config.read_bytes()
+    code, result = helper.run("RegisterClaudeDesktop", config, "-ServerVersion", "0.1.33.1; calc")
+    assert code == 1 and "Not a version number" in result["error"]
+    assert config.read_bytes() == before
+
+
+@windows_powershell
+def test_uninstalling_removes_every_entry_setup_made_and_only_those(helper: Helper) -> None:
+    ours = {"command": str(helper.server)}
+    users = {"command": "C:\\tools\\freecad-mcp.exe"}
+    data = {"mcpServers": {"freecad": ours, "freecad_0_1_33_1": ours, "freecad_0_1_30_0": users, "other": {"command": "x"}}}
+    config = write_settings(helper.root / "claude_desktop_config.json", data)
+    assert helper.run("UnregisterClaudeDesktop", config)[0] == 0
+    assert read_settings(config) == {"mcpServers": {"freecad_0_1_30_0": users, "other": {"command": "x"}}}
 
 
 FAKE_WINGET = """

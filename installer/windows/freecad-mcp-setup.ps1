@@ -22,8 +22,9 @@
     InstallServer            uv tool install the bundled freecad-mcp wheel.
     InstallAddon             Copy the addon to <ModDir>\FreeCADMCP, backing up a previous copy.
     RegisterClaudeCode       claude mcp add the server (user scope) unless a 'freecad' server exists.
-    RegisterClaudeDesktop    Add the server to claude_desktop_config.json unless a 'freecad' entry exists.
-    UnregisterClaudeDesktop  Remove the 'freecad' entry from claude_desktop_config.json if it is ours.
+    RegisterClaudeDesktop    Add the server to claude_desktop_config.json as 'freecad_<version>' (see -ServerVersion). An entry of
+                             ours from an earlier version is renamed, keeping its settings; a FreeCAD server of the user's is left alone.
+    UnregisterClaudeDesktop  Remove our 'freecad' / 'freecad_<version>' entries from claude_desktop_config.json.
     Uninstall                Remove the uv tool, our Claude Code and Claude Desktop entries, and the addon copy.
 #>
 [CmdletBinding()]
@@ -38,6 +39,8 @@ param(
     [string]$BackupDir = '',
     [string]$AddonDir = '',
     [string]$ServerExe = '',
+    # Names the Claude Desktop entry 'freecad_<version>' (0.1.33.1 -> freecad_0_1_33_1) so the version shows in Claude's server list.
+    [string]$ServerVersion = '',
     [string]$FreeCADCmd = '',
     [string]$DesktopConfig = '',
     # Test seams: a stand-in winget, and the name of the Claude Desktop Store package to look for.
@@ -796,6 +799,29 @@ function Backup-ConfigFile {
     Write-Log ('Backed up {0} to {1}' -f $Path, $target)
 }
 
+function Get-DesktopServerName {
+    # 'freecad', or 'freecad_0_1_33_1' for -ServerVersion 0.1.33.1 (dots are not allowed in MCP server names).
+    if (-not $ServerVersion) { return $script:ServerName }
+    if ($ServerVersion -notmatch '^\d+(\.\d+)+$') { throw ('Not a version number: {0}' -f $ServerVersion) }
+    return ('{0}_{1}' -f $script:ServerName, ($ServerVersion -replace '\.', '_'))
+}
+
+function Test-FreeCADServerName {
+    # 'freecad', or 'freecad_<version>' as this installer names its entry.
+    param([string]$Name)
+    return (($Name -ceq $script:ServerName) -or ($Name -cmatch '^freecad_\d+(_\d+)+$'))
+}
+
+function Test-OurDesktopEntry {
+    # True when the entry runs the server executable this installer installed; anything else is the user's own.
+    param($Entry)
+    $command = ''
+    if ($Entry.Value -is [System.Management.Automation.PSCustomObject] -and $Entry.Value.PSObject.Properties['command']) {
+        $command = [string]$Entry.Value.command
+    }
+    return [string]::Equals($command, $ServerExe, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Register-ClaudeDesktop {
     $config = Find-ClaudeDesktopConfig
     if (-not $config) {
@@ -819,20 +845,45 @@ function Register-ClaudeDesktop {
         if ($property) { $property.Value = $servers }
         else { Add-Member -InputObject $data -NotePropertyName 'mcpServers' -NotePropertyValue $servers }
     }
-    if ($servers.PSObject.Properties[$script:ServerName]) {
-        # Do not overwrite a server the user configured (custom host, token, ...).
-        Write-Log "A Claude Desktop server named 'freecad' already exists; leaving it unchanged."
-        Write-Result @{ claude_desktop_registered = 'existing'; claude_desktop_config = $config }
+    $target = Get-DesktopServerName
+    if ($servers.PSObject.Properties[$target]) {
+        # Do not overwrite a server the user configured (custom host, token, ...), or one we already added.
+        Write-Log ("A Claude Desktop server named '{0}' already exists; leaving it unchanged." -f $target)
+        Write-Result @{ claude_desktop_registered = 'existing'; claude_desktop_config = $config; claude_desktop_server = $target }
+        return
+    }
+    $mine = @(); $theirs = @()
+    foreach ($property in @($servers.PSObject.Properties)) {
+        if (-not (Test-FreeCADServerName $property.Name)) { continue }
+        if (Test-OurDesktopEntry $property) { $mine += $property } else { $theirs += $property }
+    }
+    if ($theirs.Count -gt 0) {
+        # A FreeCAD server the user pointed somewhere else: never add a second one next to it.
+        Write-Log ("A Claude Desktop server named '{0}' that this installer did not add exists; leaving it unchanged." -f $theirs[0].Name)
+        Write-Result @{ claude_desktop_registered = 'existing'; claude_desktop_config = $config; claude_desktop_server = $theirs[0].Name }
+        return
+    }
+    if ($mine.Count -gt 0) {
+        # Our entry from an earlier version: take it over under the new name with its settings (arguments, ...) intact,
+        # so an update leaves one entry in Claude Desktop, not one per version.
+        $previous = $mine[0].Name
+        $value = $mine[0].Value
+        foreach ($old in $mine) { [void]$servers.PSObject.Properties.Remove($old.Name) }
+        Add-Member -InputObject $servers -NotePropertyName $target -NotePropertyValue $value
+        Backup-ConfigFile $config
+        Save-JsonObject -Path $config -Data $data
+        Write-Log ("Renamed the Claude Desktop server '{0}' to '{1}' in {2}" -f $previous, $target, $config)
+        Write-Result @{ claude_desktop_registered = 'renamed'; claude_desktop_config = $config; claude_desktop_server = $target; claude_desktop_previous = $previous }
         return
     }
 
     $entry = [ordered]@{ command = $ServerExe }
     if ($FreeCADCmd) { $entry['args'] = @('--freecadcmd', $FreeCADCmd) }
-    Add-Member -InputObject $servers -NotePropertyName $script:ServerName -NotePropertyValue $entry
+    Add-Member -InputObject $servers -NotePropertyName $target -NotePropertyValue $entry
     if ($exists) { Backup-ConfigFile $config }
     Save-JsonObject -Path $config -Data $data
-    Write-Log ("Added the 'freecad' server to {0}" -f $config)
-    Write-Result @{ claude_desktop_registered = 'added'; claude_desktop_config = $config }
+    Write-Log ("Added the '{0}' server to {1}" -f $target, $config)
+    Write-Result @{ claude_desktop_registered = 'added'; claude_desktop_config = $config; claude_desktop_server = $target }
 }
 
 function Unregister-ClaudeDesktop {
@@ -844,21 +895,18 @@ function Unregister-ClaudeDesktop {
             $data = Read-JsonObject $config
             $property = $data.PSObject.Properties['mcpServers']
             if (-not $property -or $property.Value -isnot [System.Management.Automation.PSCustomObject]) { continue }
-            $entry = $property.Value.PSObject.Properties[$script:ServerName]
-            if (-not $entry) { continue }
-            $command = ''
-            if ($entry.Value -is [System.Management.Automation.PSCustomObject] -and $entry.Value.PSObject.Properties['command']) {
-                $command = [string]$entry.Value.command
-            }
-            # Only remove the entry this installer created, not one the user pointed elsewhere.
-            if (-not [string]::Equals($command, $ServerExe, [StringComparison]::OrdinalIgnoreCase)) {
-                Write-Log ("The 'freecad' server in {0} was not added by this installer; leaving it." -f $config)
+            $named = @($property.Value.PSObject.Properties | Where-Object { Test-FreeCADServerName $_.Name })
+            if ($named.Count -eq 0) { continue }
+            # Only remove the entries this installer created, not one the user pointed elsewhere.
+            $ours = @($named | Where-Object { Test-OurDesktopEntry $_ })
+            if ($ours.Count -eq 0) {
+                Write-Log ("The '{0}' server in {1} was not added by this installer; leaving it." -f $named[0].Name, $config)
                 continue
             }
             Backup-ConfigFile $config
-            $property.Value.PSObject.Properties.Remove($script:ServerName)
+            foreach ($entry in $ours) { [void]$property.Value.PSObject.Properties.Remove($entry.Name) }
             Save-JsonObject -Path $config -Data $data
-            Write-Log ("Removed the 'freecad' server from {0}" -f $config)
+            Write-Log ("Removed the '{0}' server from {1}" -f ($ours | ForEach-Object { $_.Name } | Select-Object -First 1), $config)
         } catch {
             # Uninstalling must not fail because a settings file is unreadable.
             Write-Log ('Could not update {0}: {1}' -f $config, $_.Exception.Message)

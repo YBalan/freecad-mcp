@@ -3,9 +3,15 @@
     uv run python scripts/build_installers.py mcpb      # dist/freecad-mcp-<version>.mcpb
     uv run python scripts/build_installers.py windows   # dist/FreeCAD-MCP-Setup-<version>.exe (also builds the .mcpb)
 
-The release version comes from ``addon/FreeCADMCP/package.xml``; nothing here
-carries its own version literal. Both artifacts embed the wheel built from this
-checkout so the MCP server and the FreeCAD addon always match.
+The release version is ``<upstream version>.<this fork's revision>``, for example 0.1.33.2:
+upstream's version comes from ``addon/FreeCADMCP/package.xml``, the revision from
+``installer/VERSION`` (a file only this fork owns). This fork never edits package.xml or
+server.json, which upstream also edits; that is what used to cause merge conflicts. Instead
+the release version is stamped into copies made at build time, so the wheel, the bundled
+addon, the bundle and the installer all report it.
+
+Both artifacts embed the wheel built from this checkout so the MCP server and the
+FreeCAD addon always match.
 """
 
 import argparse
@@ -13,6 +19,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -24,6 +31,8 @@ from bump_version import METADATA, ROOT, read_version  # noqa: E402
 INSTALLER_DIR = ROOT / "installer"
 MCPB_SOURCE = INSTALLER_DIR / "mcpb"
 INNO_SCRIPT = INSTALLER_DIR / "windows" / "FreeCADMCP.iss"
+VERSION_FILE = INSTALLER_DIR / "VERSION"
+ADDON_SOURCE = METADATA.parent
 BUILD_DIR = ROOT / "build" / "installer"
 DIST_DIR = ROOT / "dist"
 MCPB_CLI = "@anthropic-ai/mcpb@2.1.2"
@@ -45,7 +54,33 @@ def installer_filename(version: str) -> str:
 
 
 def package_version() -> str:
-    return read_version(METADATA)
+    """Upstream's freecad-mcp version (X.Y.Z), from package.xml. This fork never edits that file."""
+    version = read_version(METADATA)
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        raise BuildError(f"{METADATA} must have a version like 1.2.3 for the release version to build on it, found {version!r}")
+    return version
+
+
+def stored_release_version(path: Path = VERSION_FILE) -> str:
+    """The last release version recorded in installer/VERSION, which is ``<upstream>.<revision>``."""
+    try:
+        version = path.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise BuildError(f"Cannot read the release version from {path}: {error}") from error
+    if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version):
+        raise BuildError(f"{path} must contain a version like 0.1.33.1 (upstream version, then your revision), found {version!r}")
+    return version
+
+
+def release_version(path: Path = VERSION_FILE, upstream: str | None = None) -> str:
+    """``<upstream version>.<revision>`` for the checkout.
+
+    The revision is the one in installer/VERSION while it belongs to the current upstream version;
+    once upstream has moved on (a merge changed package.xml) the revision starts again at 1.
+    """
+    upstream = upstream or package_version()
+    stored = stored_release_version(path)
+    return stored if stored.startswith(f"{upstream}.") else f"{upstream}.1"
 
 
 def run(command: list[str], **kwargs) -> None:
@@ -58,15 +93,53 @@ def run(command: list[str], **kwargs) -> None:
         raise BuildError(f"{command[0]} failed with exit code {error.returncode}") from error
 
 
+PACKAGE_XML_VERSION = re.compile(r"<version>[^<]*</version>")
+SKIP_BYTECODE = shutil.ignore_patterns("__pycache__", "*.pyc")
+
+
+def stamped_package_xml(version: str, source: Path = METADATA) -> str:
+    """Upstream's package.xml with ``version`` in its <version> element. The tracked file is not changed."""
+    text, count = PACKAGE_XML_VERSION.subn(f"<version>{version}</version>", source.read_text(encoding="utf-8"), count=1)
+    if count != 1:
+        raise BuildError(f"No <version> element found in {source}")
+    return text
+
+
+def stage_wheel_source(stage: Path, version: str) -> None:
+    """Copy what the wheel needs into ``stage``, with the release version in package.xml.
+
+    hatchling reads the wheel's version from package.xml, so building from this copy gives the
+    wheel (and the server's reported version) the release version without editing the real file.
+    """
+    if stage.exists():
+        shutil.rmtree(stage)
+    shutil.copytree(ROOT / "src", stage / "src", ignore=SKIP_BYTECODE)
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
+        shutil.copy2(ROOT / name, stage / name)
+    package_xml = stage / METADATA.relative_to(ROOT)
+    package_xml.parent.mkdir(parents=True)
+    package_xml.write_text(stamped_package_xml(version), encoding="utf-8")
+
+
+def stage_addon(stage: Path, version: str) -> None:
+    """Copy the FreeCAD addon into ``stage`` with the release version in its package.xml."""
+    if stage.exists():
+        shutil.rmtree(stage)
+    shutil.copytree(ADDON_SOURCE, stage, ignore=SKIP_BYTECODE)
+    (stage / METADATA.name).write_text(stamped_package_xml(version), encoding="utf-8")
+
+
 def build_wheel(version: str, out_dir: Path) -> Path:
-    """Build the freecad-mcp wheel for the current checkout and return its path."""
+    """Build the freecad-mcp wheel, versioned ``version``, and return its path."""
     uv = shutil.which("uv")
     if not uv:
         raise BuildError("uv is required to build the wheel: https://docs.astral.sh/uv/")
+    source = BUILD_DIR / "wheel-source"
+    stage_wheel_source(source, version)
     if out_dir.exists():
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
-    run([uv, "build", "--wheel", "--out-dir", str(out_dir)], cwd=ROOT)
+    run([uv, "build", "--wheel", "--out-dir", str(out_dir)], cwd=source)
     wheels = sorted(out_dir.glob(f"freecad_mcp-{version}-*.whl"))
     if len(wheels) != 1:
         raise BuildError(f"Expected one freecad_mcp-{version} wheel in {out_dir}, found {len(wheels)}")
@@ -166,6 +239,7 @@ def build_windows_installer(
     stage.mkdir(parents=True)
     shutil.copy2(wheel, stage / wheel.name)
     shutil.copy2(mcpb, stage / mcpb.name)
+    stage_addon(stage / "addon" / "FreeCADMCP", version)
     output_dir.mkdir(parents=True, exist_ok=True)
     run(
         [
@@ -194,8 +268,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     output_dir = args.output_dir.resolve()
     try:
-        version = package_version()
-        print(f"Release version {version} (from {METADATA.relative_to(ROOT)}) at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC")
+        upstream = package_version()
+        version = release_version(upstream=upstream)
+        print(
+            f"Release version {version} = upstream {upstream} (from {METADATA.relative_to(ROOT)}) + revision "
+            f"{version.rpartition('.')[2]} (from {VERSION_FILE.relative_to(ROOT)}) at {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC"
+        )
         wheel = build_wheel(version, BUILD_DIR / "wheel")
         mcpb = build_mcpb(version, wheel, output_dir, args.validate)
         if args.target in ("windows", "all"):

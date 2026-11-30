@@ -32,11 +32,6 @@ You need FreeCAD and [uv / uvx](https://docs.astral.sh/uv/guides/tools/).
 FreeCAD MCP has two components: an addon running inside FreeCAD and an MCP server
 launched by your client.
 
-On Windows, the [installer](docs/windows-installer.md) checks and installs uv,
-Python, FreeCAD and Claude Desktop, sets up both components and can register the
-server with Claude Desktop and Claude Code. A `.mcpb` extension for Claude Desktop is built
-alongside it as an alternative.
-
 ### 1. Install and start the FreeCAD addon
 
 ```bash
@@ -75,7 +70,6 @@ default.
 | Guide | Contents |
 | --- | --- |
 | [Installation](docs/installation.md) | Addon directories, setup screenshots, running from source |
-| [Windows installer](docs/windows-installer.md) | One-click Windows setup, Claude Desktop (installer option or .mcpb extension), Claude Code, building the artifacts |
 | [Configuration](docs/configuration.md) | Auto-start, text feedback, remote connections, HTTP transport |
 | [Restricted mode](docs/restricted-mode.md) | Opt-in typed CAD operations, document scope, and disabled Python tools |
 | [Docker](docs/docker.md) | Running the MCP server in a container, client setup, networking |

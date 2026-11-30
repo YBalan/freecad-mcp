@@ -13,7 +13,7 @@
 ; (/MERGETASKS keeps the other defaults; /TASKS would deselect every task it does not list.)
 
 #ifndef AppVersion
-  #error AppVersion is not defined. Build with scripts/build_installers.py (it passes /DAppVersion=X.Y.Z).
+  #error AppVersion is not defined. Build with scripts/build_installers.py (it passes /DAppVersion=X.Y.Z.N).
 #endif
 #ifndef StageDir
   #error StageDir is not defined. Build with scripts/build_installers.py.
@@ -38,7 +38,7 @@ AppPublisher=FreeCAD MCP contributors
 AppPublisherURL={#AppUrl}
 AppSupportURL={#AppUrl}/issues
 AppUpdatesURL={#AppUrl}/releases
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppVersion}
 VersionInfoDescription={#AppName} setup
 DefaultDirName={autopf}\{#AppName}
 DisableDirPage=yes
@@ -71,7 +71,8 @@ Name: "claudedesktop"; Description: "Add the FreeCAD MCP server to Claude Deskto
 
 [Files]
 ; Installed copy: kept in {app} so the addon can be redeployed and the uninstaller has its helper.
-Source: "..\..\addon\FreeCADMCP\*"; DestDir: "{app}\addon\FreeCADMCP"; Excludes: "__pycache__,*.pyc"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The addon comes from the staging folder, where build_installers.py has put the release version in its package.xml.
+Source: "{#StageDir}\addon\FreeCADMCP\*"; DestDir: "{app}\addon\FreeCADMCP"; Excludes: "__pycache__,*.pyc"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\{#WheelFile}"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "{#StageDir}\{#McpbFile}"; DestDir: "{app}\claude-desktop"; DestName: "FreeCAD-MCP.mcpb"; Flags: ignoreversion
 Source: "{#Helper}"; DestDir: "{app}\scripts"; Flags: ignoreversion
@@ -686,7 +687,9 @@ begin
 
   if WizardIsTaskSelected('claudedesktop') then
   begin
-    Args := '-ServerExe "' + ServerExe + '" -BackupDir "' + ExpandConstant('{localappdata}\FreeCAD MCP\backup') + '"';
+    { The entry is named after the version (freecad_0_1_33_1) so Claude Desktop's server list shows it. }
+    Args := '-ServerExe "' + ServerExe + '" -ServerVersion "{#AppVersion}" -BackupDir "' +
+      ExpandConstant('{localappdata}\FreeCAD MCP\backup') + '"';
     if FreeCADCmdPath <> '' then
       Args := Args + ' -FreeCADCmd "' + FreeCADCmdPath + '"';
     if RunHelper('RegisterClaudeDesktop', Args) then
@@ -695,12 +698,19 @@ begin
       if Status = 'added' then
       begin
         DesktopHandled := True;
-        DesktopNote := 'Claude Desktop: the FreeCAD server was added to its settings. Quit Claude Desktop completely (tray icon, Quit) and open it again.';
+        DesktopNote := 'Claude Desktop: the FreeCAD server was added to its settings as "' + InfoValue('claude_desktop_server') +
+          '". Quit Claude Desktop completely (tray icon, Quit) and open it again.';
+      end
+      else if Status = 'renamed' then
+      begin
+        DesktopHandled := True;
+        DesktopNote := 'Claude Desktop: the FreeCAD server "' + InfoValue('claude_desktop_previous') + '" was renamed to "' +
+          InfoValue('claude_desktop_server') + '" (its settings were kept). Quit Claude Desktop completely (tray icon, Quit) and open it again.';
       end
       else if Status = 'existing' then
       begin
         DesktopHandled := True;
-        DesktopNote := 'Claude Desktop: a "freecad" server is already configured there, so it was left unchanged.';
+        DesktopNote := 'Claude Desktop: a FreeCAD server ("' + InfoValue('claude_desktop_server') + '") is already configured there, so it was left unchanged.';
       end
       else
         DesktopNote := 'Claude Desktop: its settings were not found, so nothing was added. Start Claude Desktop once, then use the Start menu shortcut "Add to Claude Desktop (.mcpb)".';
