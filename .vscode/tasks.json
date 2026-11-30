@@ -13,7 +13,7 @@
     },
     {
       "label": "Create GitHub release",
-      "detail": "Picks the version (a new patch version if the tag is taken), builds the installer and creates the release with the .exe and .mcpb attached, from the branch you are on. Needs the gh CLI and a committed, pushed HEAD.",
+      "detail": "Picks the version (upstream version + your revision; a new revision if the tag is taken), builds the installer and creates the release with the .exe and .mcpb attached, from the branch you are on. Needs the gh CLI and a committed, pushed HEAD.",
       "type": "process",
       "command": "uv",
       "args": [
@@ -38,11 +38,9 @@
       "type": "pickString",
       "description": "Which version should be released?",
       "options": [
-        { "label": "auto: current version, or the next patch version if its tag is taken", "value": "auto" },
+        { "label": "auto: current version, or the next revision (0.1.33.1 -> 0.1.33.2) if its tag is taken", "value": "auto" },
         { "label": "current: this version only (fails if it was already released)", "value": "current" },
-        { "label": "patch: bump to the next patch version, commit and push", "value": "patch" },
-        { "label": "minor: bump to the next minor version, commit and push", "value": "minor" },
-        { "label": "major: bump to the next major version, commit and push", "value": "major" },
+        { "label": "next: take the next revision, commit and push installer/VERSION", "value": "next" },
         { "label": "replace: delete the existing release and tag of this version, then recreate", "value": "replace" }
       ],
       "default": "auto"

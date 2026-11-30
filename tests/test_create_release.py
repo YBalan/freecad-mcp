@@ -51,11 +51,14 @@ def test_missing_assets_tell_the_user_to_build(tmp_path: Path) -> None:
 
 def test_notes_carry_checksums_and_the_signing_caveat(tmp_path: Path) -> None:
     assets = fake_assets(tmp_path)
-    notes = release.release_notes("1.2.3", "v1.2.3", "owner/repo", assets)
+    notes = release.release_notes("1.2.3", "v1.2.3", "owner/repo", assets, "0.9.9")
     for path in assets:
         assert f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}" in notes
     assert "https://github.com/owner/repo/blob/v1.2.3/docs/windows-installer.md" in notes
     assert "not code-signed" in notes
+    # The version is upstream's plus this fork's revision, and the notes say so.
+    assert "## FreeCAD MCP 1.2.3" in notes and "Built on upstream freecad-mcp 0.9.9" in notes
+    assert "(3) is this fork's own revision" in notes
 
 
 @pytest.mark.parametrize(
@@ -127,13 +130,15 @@ class Flow:
     """Stands in for git, GitHub and the build so `main` can be run and its order of actions checked."""
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, branch: str = "installer", default: str = "main",
-                 taken: tuple[str, ...] = (), published: bool = True, behind: int = 0) -> None:
+                 taken: tuple[str, ...] = (), published: bool = True, behind: int = 0, stored: str = "1.2.3") -> None:
         self.calls: list[str] = []
         self.taken = set(taken)
         calls = self.calls
         monkeypatch.setattr(release.shutil, "which", lambda name: "gh")
         script_git(monkeypatch, {("auth",): completed("")})
-        monkeypatch.setattr(release, "package_version", lambda: "1.2.3")
+        monkeypatch.setattr(release, "release_version", lambda: "1.2.3")
+        monkeypatch.setattr(release, "stored_release_version", lambda: stored)  # what installer/VERSION says
+        monkeypatch.setattr(release, "package_version", lambda: "0.9.9")  # upstream's: not the release number
         monkeypatch.setattr(release, "current_branch", lambda: branch)
         monkeypatch.setattr(release, "default_branch", lambda gh: default)
         monkeypatch.setattr(release, "upstream_and_behind", lambda: (f"origin/{branch}" if branch else "", behind))
@@ -186,17 +191,22 @@ def test_default_mode_is_a_draft(monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 # --- versions and what to do about an existing tag ------------------------------------------------
 
 @pytest.mark.parametrize(
-    ("version", "kind", "expected"),
-    [("0.1.32", "patch", "0.1.33"), ("0.1.32", "minor", "0.2.0"), ("0.1.32", "major", "1.0.0"), ("1.9.9", "patch", "1.9.10")],
+    ("version", "expected"),
+    [("0.1.33.1", "0.1.33.2"), ("0.1.33.9", "0.1.33.10"), ("1.2.3", "1.2.4")],
 )
-def test_bumped_versions(version: str, kind: str, expected: str) -> None:
-    assert release.bumped(version, kind) == expected
+def test_the_next_revision_changes_only_the_last_number(version: str, expected: str) -> None:
+    # The numbers before the revision are upstream's, so a release never bumps them.
+    assert release.next_revision(version) == expected
 
 
-@pytest.mark.parametrize(("version", "kind"), [("1.2", "patch"), ("v1.2.3", "patch"), ("1.2.3-rc1", "minor"), ("1.2.3", "huge")])
-def test_bumping_rejects_what_it_cannot_understand(version: str, kind: str) -> None:
+@pytest.mark.parametrize("version", ["1.2", "v1.2.3", "1.2.3-rc1", "1.2.3.x", ""])
+def test_bumping_rejects_what_it_cannot_understand(version: str) -> None:
     with pytest.raises(release.ReleaseError):
-        release.bumped(version, kind)
+        release.next_revision(version)
+
+
+def test_only_revisions_can_be_chosen_not_upstreams_numbers() -> None:
+    assert release.RELEASE_AS == ("auto", "current", "next", "replace")
 
 
 def taken(monkeypatch: pytest.MonkeyPatch, *tags: str, draft: bool = False) -> None:
@@ -225,17 +235,16 @@ def test_current_refuses_a_taken_version_and_names_the_ways_out(monkeypatch: pyt
         release.choose_plan("gh", "1.2.3", "current")
 
 
-@pytest.mark.parametrize(("kind", "expected"), [("patch", "1.2.4"), ("minor", "1.3.0"), ("major", "2.0.0")])
-def test_explicit_bumps(monkeypatch: pytest.MonkeyPatch, kind: str, expected: str) -> None:
-    taken(monkeypatch, "v1.2.3")
-    plan = release.choose_plan("gh", "1.2.3", kind)
-    assert (plan.version, plan.bump) == (expected, True)
+def test_next_takes_the_next_revision_even_when_the_current_one_is_free(monkeypatch: pytest.MonkeyPatch) -> None:
+    taken(monkeypatch)
+    plan = release.choose_plan("gh", "0.1.33.1", "next")
+    assert (plan.version, plan.previous, plan.bump) == ("0.1.33.2", "0.1.33.1", True)
 
 
 def test_an_explicit_bump_never_skips_over_a_taken_version(monkeypatch: pytest.MonkeyPatch) -> None:
     taken(monkeypatch, "v1.2.3", "v1.2.4")
     with pytest.raises(release.ReleaseError, match=r"v1\.2\.4 already exists"):
-        release.choose_plan("gh", "1.2.3", "patch")
+        release.choose_plan("gh", "1.2.3", "next")
 
 
 def test_replace_remembers_what_it_will_delete(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -348,7 +357,7 @@ def remote_rev(origin: Path, branch: str) -> str:
 
 @pytest.fixture
 def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """A bare 'origin' with main pushed, and a working clone with the real version files."""
+    """A bare 'origin' with main pushed, and a working clone with the fork's version file and upstream's files."""
     for name, value in {"AUTHOR_NAME": "T", "AUTHOR_EMAIL": "t@example.com", "COMMITTER_NAME": "T", "COMMITTER_EMAIL": "t@example.com"}.items():
         monkeypatch.setenv(f"GIT_{name}", value)
     origin, work = tmp_path / "origin.git", tmp_path / "work"
@@ -356,8 +365,10 @@ def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     sh(tmp_path, "clone", str(origin), str(work))
     sh(work, "checkout", "-B", "main")
     (work / "addon" / "FreeCADMCP").mkdir(parents=True)
-    shutil.copy(release.METADATA, work / "addon" / "FreeCADMCP" / "package.xml")
-    shutil.copy(release.REGISTRY, work / "server.json")
+    (work / "installer").mkdir()
+    (work / "installer" / "VERSION").write_text("9.9.9.8\n", encoding="utf-8")
+    (work / "addon" / "FreeCADMCP" / "package.xml").write_text("<version>0.1.33</version>\n", encoding="utf-8")
+    (work / "server.json").write_text('{"version": "0.1.33"}\n', encoding="utf-8")
     (work / "README.md").write_text("readme\n", encoding="utf-8")
     sh(work, "add", "-A")
     sh(work, "commit", "-m", "initial")
@@ -366,9 +377,7 @@ def repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
 
 
 def bump_in(work: Path) -> str:
-    return release.bump_commit_push(
-        "9.9.9", repo=work, metadata=work / "addon" / "FreeCADMCP" / "package.xml", registry=work / "server.json"
-    )
+    return release.bump_commit_push("9.9.9.9", repo=work, version_file=work / "installer" / "VERSION")
 
 
 def test_a_bump_is_committed_and_pushed_to_the_branch_you_are_on_and_nothing_else(repos: tuple[Path, Path]) -> None:
@@ -383,12 +392,23 @@ def test_a_bump_is_committed_and_pushed_to_the_branch_you_are_on_and_nothing_els
 
     assert remote_rev(origin, "main") == main_before  # the default branch is never touched
     assert remote_rev(origin, "installer") == sh(work, "rev-parse", "HEAD")
-    assert sh(work, "log", "-1", "--format=%s") == "chore: release v9.9.9"
-    assert set(sh(work, "show", "--name-only", "--format=", "HEAD").splitlines()) == {"addon/FreeCADMCP/package.xml", "server.json"}
+    assert sh(work, "log", "-1", "--format=%s") == "chore: release v9.9.9.9"
+    # Only the fork's own version file changes: upstream's package.xml and server.json stay as they were,
+    # so a later merge of upstream's own release bump cannot conflict.
+    assert sh(work, "show", "--name-only", "--format=", "HEAD").splitlines() == ["installer/VERSION"]
     status = [line.strip() for line in sh(work, "status", "--porcelain").splitlines()]
     assert status == ["M README.md", "?? notes.txt"]  # other work was not swept into the commit
-    assert "<version>9.9.9</version>" in (work / "addon" / "FreeCADMCP" / "package.xml").read_text(encoding="utf-8")
-    assert json.loads((work / "server.json").read_text(encoding="utf-8"))["version"] == "9.9.9"
+    assert (work / "installer" / "VERSION").read_text(encoding="utf-8") == "9.9.9.9\n"
+    assert "0.1.33" in (work / "addon" / "FreeCADMCP" / "package.xml").read_text(encoding="utf-8")
+    assert json.loads((work / "server.json").read_text(encoding="utf-8"))["version"] == "0.1.33"
+
+
+def test_the_first_bump_can_commit_a_version_file_git_has_not_seen_yet(repos: tuple[Path, Path]) -> None:
+    _, work = repos
+    sh(work, "rm", "-q", "--cached", "installer/VERSION")  # as in a clone from before installer/VERSION existed
+    sh(work, "commit", "-m", "untrack")
+    assert bump_in(work) == "origin/main"
+    assert sh(work, "show", "--name-only", "--format=", "HEAD").splitlines() == ["installer/VERSION"]
 
 
 def test_a_bump_on_a_new_branch_publishes_that_branch_and_sets_its_upstream(repos: tuple[Path, Path]) -> None:
@@ -407,7 +427,7 @@ def test_a_failed_push_keeps_the_commit_and_says_how_to_finish(repos: tuple[Path
     sh(work, "remote", "set-url", "origin", str(tmp_path / "gone.git"))
     with pytest.raises(release.ReleaseError, match=r"committed locally.*git push"):
         bump_in(work)
-    assert sh(work, "log", "-1", "--format=%s") == "chore: release v9.9.9"
+    assert sh(work, "log", "-1", "--format=%s") == "chore: release v9.9.9.9"
 
 
 # --- the whole flow ---------------------------------------------------------------------------------
@@ -417,6 +437,14 @@ def test_a_taken_version_is_bumped_pushed_built_and_released_in_that_order(monke
     assert release.main(["--yes"]) == 0
     assert flow.steps == ["bump 1.2.4", "build", "create v1.2.4"]
     assert "--draft" in flow.created[0]
+
+
+def test_a_new_upstream_version_restarts_the_revision_and_updates_installer_version(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A merge brought in upstream 1.2.4: installer/VERSION still says 1.2.3.x, but the tag v1.2.4.1 is free.
+    # The build already uses <new upstream>.1 (release_version); the release records it in the same bump step.
+    flow = Flow(monkeypatch, tmp_path, stored="1.2.2")
+    assert release.main(["--yes"]) == 0
+    assert flow.steps == ["bump 1.2.3", "build", "create v1.2.3"]
 
 
 def test_nothing_changes_before_the_user_has_confirmed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

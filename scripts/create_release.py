@@ -2,18 +2,22 @@
 
     uv run python scripts/create_release.py                       # draft; new version if the tag is taken
     uv run python scripts/create_release.py --mode publish        # publish immediately
-    uv run python scripts/create_release.py --release-as minor    # bump the minor version first
+    uv run python scripts/create_release.py --release-as next     # take the next revision even if this one is free
     uv run python scripts/create_release.py --release-as replace  # delete and recreate the current release
     uv run python scripts/create_release.py --dry-run             # run every check, change nothing
 
-The tag is v<version> with the version from addon/FreeCADMCP/package.xml, created on the
-commit you have checked out, on whatever branch that is. Nothing here touches the default
-branch: a version bump is committed to, and pushed from, the branch you are on.
+The version is <upstream version>.<your revision>, for example 0.1.33.2: upstream's version comes
+from package.xml, the revision from installer/VERSION. The tag is v<version>, created on the commit
+you have checked out, on whatever branch that is. Nothing here touches the default branch: a
+version bump is committed to, and pushed from, the branch you are on. installer/VERSION is the
+only file a bump changes; package.xml and server.json belong to upstream and are never edited
+here, so merging upstream never conflicts with a release. When a merge brings in a new upstream
+version the revision starts again at 1.
 
 --release-as decides which version is released:
-    auto      (default) the current version if its tag is free, otherwise the next free patch version
+    auto      (default) the current version if its tag is free, otherwise the next free revision
     current   the current version; fails if its tag or release already exists
-    patch, minor, major   bump first (package.xml and server.json), commit, push, then release
+    next      the next revision (installer/VERSION is committed and pushed first), then release
     replace   delete the existing release and tag of the current version, then create it again
 
 The release files are built by this script, after any bump, so they carry the released version.
@@ -21,8 +25,7 @@ Pass --no-build to use files you already built.
 """
 
 import argparse
-from dataclasses import dataclass
-from datetime import date
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -36,15 +39,18 @@ from build_installers import (  # noqa: E402
     BUILD_DIR,
     DIST_DIR,
     ROOT,
+    VERSION_FILE,
+    BuildError,
     installer_filename,
     mcpb_filename,
     package_version,
+    release_version,
+    stored_release_version,
 )
 from build_installers import main as build_installers_main  # noqa: E402
-from bump_version import METADATA, REGISTRY, bump_release  # noqa: E402
 
 MODES = ("draft", "publish", "prerelease")
-RELEASE_AS = ("auto", "current", "patch", "minor", "major", "replace")
+RELEASE_AS = ("auto", "current", "next", "replace")
 MAX_VERSION_SEARCH = 100
 
 
@@ -111,10 +117,17 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def release_notes(version: str, tag: str, repo: str, assets: list[Path]) -> str:
+def release_notes(version: str, tag: str, repo: str, assets: list[Path], upstream_version: str = "") -> str:
     checksums = "\n".join(f"{sha256_of(path)}  {path.name}" for path in assets)
+    # The version is upstream's with this fork's revision added at the end.
+    bundled = (
+        f"Built on upstream freecad-mcp {upstream_version}; the last number of the version "
+        f"({version.rpartition('.')[2]}) is this fork's own revision.\n\n"
+        if upstream_version else ""
+    )
     return (
         f"## FreeCAD MCP {version}\n\n"
+        f"{bundled}"
         "| Download | Use |\n"
         "| --- | --- |\n"
         f"| `{installer_filename(version)}` | Windows installer. Checks and installs uv, Python 3.12+, FreeCAD and Claude Desktop, "
@@ -158,18 +171,15 @@ def release_command(
 
 # ---------------------------------------------------------------- versions
 
-def bumped(version: str, kind: str) -> str:
-    """The next patch, minor or major version after ``version`` (X.Y.Z)."""
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        raise ReleaseError(f"Cannot bump {version!r}: expected a version like 1.2.3")
-    major, minor, patch = (int(part) for part in version.split("."))
-    if kind == "major":
-        return f"{major + 1}.0.0"
-    if kind == "minor":
-        return f"{major}.{minor + 1}.0"
-    if kind == "patch":
-        return f"{major}.{minor}.{patch + 1}"
-    raise ReleaseError(f"Unknown bump {kind!r}; use patch, minor or major")
+def next_revision(version: str) -> str:
+    """The next revision after ``version`` (upstream's X.Y.Z, then the revision: 0.1.33.2 -> 0.1.33.3).
+
+    Only the last number changes; the numbers before it are upstream's and are not ours to bump.
+    """
+    if not re.fullmatch(r"\d+(?:\.\d+){2,}", version):
+        raise ReleaseError(f"Cannot bump {version!r}: expected a version like 0.1.33.2")
+    head, _, revision = version.rpartition(".")
+    return f"{head}.{int(revision) + 1}"
 
 
 def tag_state(gh: str, tag: str) -> TagState:
@@ -193,7 +203,7 @@ def check_release_absent(gh: str, tag: str) -> None:
     state = tag_state(gh, tag)
     if state.remote_tag:
         raise ReleaseError(
-            f"Tag {tag} already exists on origin. Release a new version (--release-as patch) "
+            f"Tag {tag} already exists on origin. Release a new revision (--release-as next) "
             "or delete and recreate it (--release-as replace)."
         )
     if state.release is not None:
@@ -212,19 +222,19 @@ def choose_plan(gh: str, current: str, release_as: str) -> Plan:
     if release_as == "current":
         what = f"Tag v{current}" if state.remote_tag else f"A GitHub release for v{current}"
         raise ReleaseError(
-            f"{what} already exists. Use --release-as auto (or patch/minor/major) for a new version, "
+            f"{what} already exists. Use --release-as auto (or next) for a new revision, "
             "or --release-as replace to delete and recreate it."
         )
     if release_as == "auto":
         candidate = current
         for _ in range(MAX_VERSION_SEARCH):
-            candidate = bumped(candidate, "patch")
+            candidate = next_revision(candidate)
             if not tag_state(gh, f"v{candidate}").exists:
                 return Plan(candidate, current, True, None)
-        raise ReleaseError(f"No free patch version found after {current}")
-    candidate = bumped(current, release_as)
+        raise ReleaseError(f"No free revision found after {current}")
+    candidate = next_revision(current)
     if tag_state(gh, f"v{candidate}").exists:
-        raise ReleaseError(f"v{candidate} already exists on GitHub. Choose a larger bump or --release-as replace.")
+        raise ReleaseError(f"v{candidate} already exists on GitHub. Use --release-as auto or --release-as replace.")
     return Plan(candidate, current, True, None)
 
 
@@ -303,20 +313,21 @@ def git(repo: Path, *args: str) -> str:
     return done.stdout.strip()
 
 
-def bump_commit_push(
-    version: str, repo: Path = ROOT, metadata: Path = METADATA, registry: Path = REGISTRY
-) -> str:
-    """Write the new version, commit just those two files and push the checked-out branch.
+def bump_commit_push(version: str, repo: Path = ROOT, version_file: Path = VERSION_FILE) -> str:
+    """Write the new release version, commit just that file and push the checked-out branch.
 
+    The version file is this fork's own (installer/VERSION): upstream's package.xml and
+    server.json are never touched, which is what keeps merging upstream conflict-free.
     Only the current branch is pushed (to its upstream, or to a new branch of the same name),
     never the default branch, and never with force. Returns the pushed branch description.
     """
     try:
-        bump_release(metadata, registry, version, date.today())
-    except (OSError, ValueError) as error:
-        raise ReleaseError(f"Could not update the version files: {error}") from error
-    files = [metadata.relative_to(repo).as_posix(), registry.relative_to(repo).as_posix()]
-    git(repo, "commit", "-m", f"chore: release v{version}", "--", *files)
+        version_file.write_text(f"{version}\n", encoding="utf-8")
+    except OSError as error:
+        raise ReleaseError(f"Could not update {version_file}: {error}") from error
+    relative = version_file.relative_to(repo).as_posix()
+    git(repo, "add", "--", relative)  # a no-op once the file is tracked; lets the very first bump commit it
+    git(repo, "commit", "-m", f"chore: release v{version}", "--", relative)
     try:
         upstream = ""
         probe = subprocess.run(
@@ -393,7 +404,7 @@ def describe(plan: Plan, repo: str, branch: str, default: str, mode: str, latest
     print(f"Branch     : {where}")
     if plan.bump:
         target = upstream or f"origin/{branch} (new branch on origin)"
-        print(f"Version    : {plan.previous} -> {plan.version}  (commit package.xml and server.json, push to {target})")
+        print(f"Version    : {plan.previous} -> {plan.version}  (commit {VERSION_FILE.relative_to(ROOT).as_posix()}, push to {target})")
     else:
         print(f"Version    : {plan.version}")
     print(f"Tag        : {plan.tag}")
@@ -409,7 +420,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--mode", choices=MODES, default="draft", help="draft (default), publish, or prerelease")
     parser.add_argument(
         "--release-as", choices=RELEASE_AS, default="auto",
-        help="which version to release (default auto: the current one, or the next free patch version if it is taken)",
+        help="which version to release (default auto: the current one, or the next free revision if it is taken)",
     )
     parser.add_argument("--yes", action="store_true", help="do not ask before committing, pushing or deleting")
     parser.add_argument("--no-build", action="store_true", help="use the files already in dist/ instead of building them")
@@ -430,7 +441,12 @@ def main(argv: list[str] | None = None) -> int:
 
         branch = current_branch()
         default = default_branch(gh)
-        plan = choose_plan(gh, package_version(), args.release_as)
+        plan = choose_plan(gh, release_version(), args.release_as)
+        stored = stored_release_version()
+        if not plan.bump and plan.version != stored:
+            # Upstream moved on (package.xml changed), so installer/VERSION still names the old release:
+            # record the new one in the same commit-and-push step as a bump.
+            plan = replace(plan, previous=stored, bump=True)
         if plan.bump and args.no_build:
             raise ReleaseError("--no-build cannot be combined with a version bump: the files must be built for the new version.")
         repo = repo_name(gh)
@@ -473,13 +489,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Asset      : {path.name} ({path.stat().st_size / 1024:.0f} kB)")
         notes_file = BUILD_DIR / f"release-notes-{plan.tag}.md"
         notes_file.parent.mkdir(parents=True, exist_ok=True)
-        notes_file.write_text(release_notes(plan.version, plan.tag, repo, assets), encoding="utf-8")
+        notes_file.write_text(release_notes(plan.version, plan.tag, repo, assets, package_version()), encoding="utf-8")
         command = release_command(gh, plan.tag, sha, f"FreeCAD MCP {plan.tag}", notes_file, assets, args.mode, latest)
         print("+", " ".join(command), flush=True)
         created = subprocess.run(command, cwd=ROOT)
         if created.returncode != 0:
             raise ReleaseError(f"gh release create failed with exit code {created.returncode}")
-    except (ReleaseError, OSError, ValueError, subprocess.TimeoutExpired) as error:
+    except (ReleaseError, BuildError, OSError, ValueError, subprocess.TimeoutExpired) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     return 0
