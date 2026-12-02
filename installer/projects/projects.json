@@ -1,0 +1,14 @@
+[
+  {
+    "id": "freecad_simple_modeling",
+    "name": "FreeCAD Simple Modeling",
+    "goal": "3D modeling in FreeCAD through the FreeCAD MCP. Simple, non-parametric models, saved to the FreeCAD folder in your Documents.",
+    "file": "FreeCAD Simple Modeling.txt"
+  },
+  {
+    "id": "freecad_parametric_modeling",
+    "name": "FreeCAD Parametric Modeling",
+    "goal": "3D modeling in FreeCAD through the FreeCAD MCP. Parametric, sketch-based models, saved to the FreeCAD folder in your Documents.",
+    "file": "FreeCAD Parametric Modeling.txt"
+  }
+]

@@ -30,6 +30,7 @@ from bump_version import METADATA, ROOT, read_version  # noqa: E402
 
 INSTALLER_DIR = ROOT / "installer"
 MCPB_SOURCE = INSTALLER_DIR / "mcpb"
+PROJECTS_SOURCE = INSTALLER_DIR / "projects"
 INNO_SCRIPT = INSTALLER_DIR / "windows" / "FreeCADMCP.iss"
 VERSION_FILE = INSTALLER_DIR / "VERSION"
 ADDON_SOURCE = METADATA.parent
@@ -158,8 +159,79 @@ def stamped_pyproject(version: str, source: Path = MCPB_SOURCE / "pyproject.toml
     return source.read_text(encoding="utf-8").replace("@VERSION@", version)
 
 
-def stage_mcpb(stage: Path, wheel: Path, version: str, source: Path = MCPB_SOURCE) -> None:
-    """Lay out the bundle: manifest, project file, entry point, wheel and license."""
+def load_projects(source: Path = PROJECTS_SOURCE) -> list[dict[str, str]]:
+    """The Claude projects this fork ships (``projects.json``), each checked to have its instruction file."""
+    try:
+        entries = json.loads((source / "projects.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise BuildError(f"Cannot read the Claude projects from {source / 'projects.json'}: {error}") from error
+    for entry in entries:
+        missing = {"id", "name", "goal", "file"} - set(entry)
+        if missing:
+            raise BuildError(f"{source / 'projects.json'}: a project lacks {sorted(missing)}")
+        if not (source / entry["file"]).is_file():
+            raise BuildError(f"{source / 'projects.json'}: {entry['file']} does not exist")
+    return entries
+
+
+def projects_readme(projects: list[dict[str, str]]) -> str:
+    """README.txt for the folder of instruction files that the Windows installer puts on the computer."""
+    lines = [
+        "FreeCAD MCP - Claude projects",
+        "=============================",
+        "",
+        "These are ready-made instructions for Claude projects that model in FreeCAD through the",
+        "FreeCAD MCP. Claude keeps projects in your Claude account, so Setup cannot create them for",
+        "you. Add each one once:",
+        "",
+        "  1. In Claude Desktop, open Projects and start a new project.",
+        "  2. Use the name and the description (\"What do you want to work on?\") given below.",
+        "  3. Open the instruction file from this folder, copy all of it and paste it into the",
+        "     project's instructions.",
+        "",
+    ]
+    for number, project in enumerate(projects, 1):
+        lines += [
+            f"Project {number}: {project['name']}",
+            f"  Name:         {project['name']}",
+            f"  Description:  {project['goal']}",
+            f"  Instructions: {project['file']}",
+            "",
+        ]
+    lines += [
+        "Without a project: when the Claude Desktop extension (.mcpb) is installed, the same",
+        "instructions are offered as prompts by the FreeCAD MCP server. Look for them in the",
+        "attachment (+) menu of a chat.",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def stage_projects(stage: Path, source: Path = PROJECTS_SOURCE) -> list[dict[str, str]]:
+    """Copy the instruction files and ``projects.json`` into ``stage`` (the bundle's own copy)."""
+    projects = load_projects(source)
+    stage.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(source / "projects.json", stage / "projects.json")
+    for project in projects:
+        shutil.copy2(source / project["file"], stage / project["file"])
+    return projects
+
+
+def stage_claude_projects(stage: Path, source: Path = PROJECTS_SOURCE) -> None:
+    """Lay out the instruction files and a README for the Windows installer to copy to {app}."""
+    projects = load_projects(source)
+    if stage.exists():
+        shutil.rmtree(stage)
+    stage.mkdir(parents=True)
+    for project in projects:
+        shutil.copy2(source / project["file"], stage / project["file"])
+    (stage / "README.txt").write_text(projects_readme(projects), encoding="utf-8")
+
+
+def stage_mcpb(
+    stage: Path, wheel: Path, version: str, source: Path = MCPB_SOURCE, projects: Path = PROJECTS_SOURCE
+) -> None:
+    """Lay out the bundle: manifest, project file, entry point, Claude projects, wheel and license."""
     if wheel.name != f"freecad_mcp-{version}-py3-none-any.whl":
         raise BuildError(f"Bundle expects freecad_mcp-{version}-py3-none-any.whl, got {wheel.name}")
     if stage.exists():
@@ -169,6 +241,7 @@ def stage_mcpb(stage: Path, wheel: Path, version: str, source: Path = MCPB_SOURC
     (stage / "manifest.json").write_text(stamped_manifest(version, source / "manifest.json"), encoding="utf-8")
     (stage / "pyproject.toml").write_text(stamped_pyproject(version, source / "pyproject.toml.in"), encoding="utf-8")
     shutil.copy2(source / "src" / "server.py", stage / "src" / "server.py")
+    stage_projects(stage / "projects", projects)
     shutil.copy2(wheel, stage / "server" / wheel.name)
     shutil.copy2(ROOT / "LICENSE", stage / "LICENSE")
 
@@ -240,6 +313,7 @@ def build_windows_installer(
     shutil.copy2(wheel, stage / wheel.name)
     shutil.copy2(mcpb, stage / mcpb.name)
     stage_addon(stage / "addon" / "FreeCADMCP", version)
+    stage_claude_projects(stage / "claude-projects")
     output_dir.mkdir(parents=True, exist_ok=True)
     run(
         [

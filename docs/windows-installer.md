@@ -6,8 +6,8 @@ Two artifacts automate the setup described in the [installation guide](installat
 
 | Artifact | For | What it does |
 | --- | --- | --- |
-| `FreeCAD-MCP-Setup-<version>.exe` | Windows | Checks and installs uv, Python 3.12+, FreeCAD and Claude Desktop, installs the MCP server and the FreeCAD addon, optionally adds the server to Claude Desktop and Claude Code. |
-| `freecad-mcp-<version>.mcpb` | Claude Desktop | One-click extension that runs the MCP server, an alternative to the installer's Claude Desktop option. It does not install FreeCAD or the addon. |
+| `FreeCAD-MCP-Setup-<version>.exe` | Windows | Checks and installs uv, Python 3.12+, FreeCAD and Claude Desktop, installs the MCP server and the FreeCAD addon, optionally adds the server to Claude Desktop and Claude Code, and installs the instructions for two [Claude projects](#claude-projects). |
+| `freecad-mcp-<version>.mcpb` | Claude Desktop | One-click extension that runs the MCP server, an alternative to the installer's Claude Desktop option. It also offers the [Claude project](#claude-projects) instructions as prompts. It does not install FreeCAD or the addon. |
 
 Both embed the wheel built from the same source tree as the addon, so the server
 and the addon always speak the same RPC protocol. Build them as described
@@ -101,6 +101,37 @@ file only at startup. If Claude Desktop is installed but has never been started 
 has no settings yet, so Setup skips this step: start it once and run Setup again, or
 use the [extension](#claude-desktop-extension-mcpb) below.
 
+### Claude projects
+
+Two ready-made sets of instructions for Claude projects ship with the installer and the
+extension: **FreeCAD Simple Modeling** (Part primitives and Boolean operations, no history)
+and **FreeCAD Parametric Modeling** (sketch-based Part Design with named parameters). Both
+tell Claude to work only through the FreeCAD MCP tools, to check its work with `get_view`
+screenshots, and to save the `.FCStd` and an STL into a folder per model under the `FreeCAD`
+folder in your Documents.
+
+Claude keeps projects in your Claude account, not in a file on the computer, so no installer
+can create them for you. Instead:
+
+- **Instruction files.** Setup copies them to `<install folder>\claude-projects`
+  (`%LOCALAPPDATA%\Programs\FreeCAD MCP\claude-projects`) with a `README.txt` that gives the
+  name and description for each project. Open them from the Start menu (**Claude project
+  instructions**) or the last page of Setup. Create a project in Claude Desktop, give it the
+  name and description from the README, and paste the file into the project's instructions.
+  This is done once per account. The folder is installed in silent installs too and removed
+  by the uninstaller.
+- **Prompts.** The [extension](#claude-desktop-extension-mcpb) also serves the same
+  instructions as MCP prompts (`freecad_simple_modeling`, `freecad_parametric_modeling`), so
+  they can be added to any chat from Claude Desktop's attachment (`+`) menu without a project.
+  Only the extension does this: the entry that Setup adds to `claude_desktop_config.json` runs
+  `freecad-mcp.exe`, which is upstream's unchanged server and has no such prompts.
+
+The text lives in `installer/projects/` (`projects.json` and one `.txt` file per project),
+the single source for both routes. The instructions name no folder of one person's computer:
+Claude looks up the Documents folder inside FreeCAD, because it may be redirected to OneDrive
+and FreeCAD can run on another computer than the MCP server. To change a project, edit its
+`.txt` file and rebuild; to add one, add the file and an entry in `projects.json`.
+
 ### Silent install
 
 ```powershell
@@ -160,6 +191,9 @@ the file stays in its app folder. The bundle:
   value and passed through the environment, not the command line), text-only
   feedback, and a `FreeCADCmd` path. If the path is empty it looks for
   `FreeCADCmd.exe` in the default Windows install folders.
+
+- adds the [Claude project](#claude-projects) instructions as prompts. A problem with those
+  files is reported on stderr and never stops the FreeCAD tools from starting.
 
 FreeCAD must still run with the addon installed and its RPC server started. The
 bundle is unsigned; Claude Desktop may say so when installing it.
