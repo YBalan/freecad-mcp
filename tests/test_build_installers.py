@@ -90,10 +90,11 @@ def test_stage_and_archive_are_versioned_and_deterministic(tmp_path: Path) -> No
     assert outputs[0].read_bytes() == outputs[1].read_bytes()
     assert not list(tmp_path.glob("*.tmp"))
 
+    shipped = {f"projects/{project['file']}" for project in build.load_projects()} | {"projects/projects.json"}
     with zipfile.ZipFile(outputs[0]) as archive:
         names = archive.namelist()
         assert names[0] == "manifest.json"
-        assert set(names) == {"manifest.json", "LICENSE", "pyproject.toml", "src/server.py", f"server/{wheel.name}"}
+        assert set(names) == {"manifest.json", "LICENSE", "pyproject.toml", "src/server.py", f"server/{wheel.name}"} | shipped
         stamped = json.loads(archive.read("manifest.json"))
         project = tomllib.loads(archive.read("pyproject.toml").decode("utf-8"))
     assert stamped["version"] == "9.8.7.2"
@@ -245,7 +246,10 @@ def test_entry_main_hands_the_server_its_arguments_and_token(monkeypatch: pytest
         seen["token"] = os.environ.get("FREECAD_MCP_TOKEN")
         seen["bundle_vars"] = [key for key in os.environ if key.startswith(entry.PREFIX)]
 
+    prompts_for: list[object] = []
     monkeypatch.setattr(server, "main", fake_main)
+    # The real registration would add prompts to the server object that the other tests share.
+    monkeypatch.setattr(entry, "register_prompts", prompts_for.append)
     monkeypatch.setattr(sys, "argv", ["server.py"])
     monkeypatch.delenv("FREECAD_MCP_TOKEN", raising=False)
     monkeypatch.setenv("FREECAD_MCP_BUNDLE_HOST", "10.0.0.5")
@@ -257,7 +261,105 @@ def test_entry_main_hands_the_server_its_arguments_and_token(monkeypatch: pytest
     assert seen["argv"][:4] == ["freecad-mcp", "--host", "10.0.0.5", "--only-text-feedback"]
     assert seen["token"] == "tok"
     assert seen["bundle_vars"] == []
+    assert prompts_for == [server.mcp]  # the prompts are added to the server that then runs
     monkeypatch.delenv("FREECAD_MCP_TOKEN", raising=False)  # main() set it outside monkeypatch's records
+
+
+# --- Claude projects -----------------------------------------------------------------------------
+
+PROJECTS = ROOT / "installer" / "projects"
+
+
+def test_claude_project_files_are_complete_and_free_of_personal_paths() -> None:
+    projects = build.load_projects()
+    assert [project["id"] for project in projects] == ["freecad_simple_modeling", "freecad_parametric_modeling"]
+    assert len({project["id"] for project in projects}) == len(projects)
+    for project in projects:
+        assert re.fullmatch(r"[a-z][a-z0-9_]*", project["id"])  # a valid MCP prompt name
+        assert project["name"] and project["goal"]
+        text = (PROJECTS / project["file"]).read_text(encoding="utf-8")
+        assert text.startswith("# FreeCAD Modeling Assistant")
+        text.encode("ascii")  # these files are pasted into Notepad and Claude; keep them plain
+        # A path of the author's machine must not ship to everyone: the folder is looked up at run time.
+        for personal in ("C:\\Users", "Yurii", "OneDrive\\"):
+            assert personal not in text + project["goal"]
+        assert "QStandardPaths.DocumentsLocation" in text
+
+
+def test_claude_projects_are_offered_as_prompts_with_their_instructions() -> None:
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("test")
+    added = entry.register_prompts(server, PROJECTS)
+    projects = build.load_projects()
+    assert added == [project["id"] for project in projects]
+
+    listed = {prompt.name: prompt for prompt in asyncio.run(server.list_prompts())}
+    assert set(listed) == set(added)
+    for project in projects:
+        prompt = listed[project["id"]]
+        assert (prompt.title, prompt.description) == (project["name"], project["goal"])
+        assert not prompt.arguments  # fixed text: nothing to fill in
+        result = asyncio.run(server.get_prompt(project["id"]))
+        assert [message.content.text for message in result.messages] == [(PROJECTS / project["file"]).read_text(encoding="utf-8")]
+
+
+def test_two_projects_keep_their_own_instructions() -> None:
+    # Each prompt must return its own file, not the last one registered (late binding in a loop).
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("test")
+    entry.register_prompts(server, PROJECTS)
+    texts = [asyncio.run(server.get_prompt(project["id"])).messages[0].content.text for project in build.load_projects()]
+    assert len(set(texts)) == 2
+    assert "sketch" in texts[1].lower() and "Do NOT use sketches" in texts[0]
+
+
+def test_a_broken_project_folder_does_not_stop_the_server(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("test")
+    assert entry.register_prompts(server, tmp_path) == []  # no projects.json
+    (tmp_path / "projects.json").write_text('[{"id": "x", "name": "X", "goal": "g", "file": "missing.txt"}]', encoding="utf-8")
+    assert entry.register_prompts(server, tmp_path) == []
+    assert asyncio.run(server.list_prompts()) == []
+    assert capsys.readouterr().err.count("prompts were not added") == 2  # reported on stderr, stdout is the protocol
+
+
+def test_the_staged_bundle_finds_its_projects(tmp_path: Path) -> None:
+    wheel = tmp_path / "freecad_mcp-1.0.0.1-py3-none-any.whl"
+    wheel.write_bytes(b"x")
+    build.stage_mcpb(tmp_path / "stage", wheel, "1.0.0.1")
+    staged = entry.load_projects(tmp_path / "stage" / "projects")
+    assert [project["id"] for project in staged] == [project["id"] for project in entry.load_projects(PROJECTS)]
+    # src/server.py looks for ../projects next to itself.
+    assert (tmp_path / "stage" / "src" / "server.py").parent.parent / "projects" == tmp_path / "stage" / "projects"
+
+
+def test_the_windows_installer_gets_the_instruction_files_and_a_readme(tmp_path: Path) -> None:
+    stage = tmp_path / "claude-projects"
+    build.stage_claude_projects(stage)
+    projects = build.load_projects()
+    assert {path.name for path in stage.iterdir()} == {project["file"] for project in projects} | {"README.txt"}
+    readme = (stage / "README.txt").read_text(encoding="utf-8")
+    readme.encode("ascii")
+    for project in projects:
+        assert project["name"] in readme and project["goal"] in readme and project["file"] in readme
+    # The installer copies exactly this folder, shows it in the Start menu and on the last page.
+    inno = INNO.read_text(encoding="utf-8")
+    assert 'Source: "{#StageDir}\\claude-projects\\*"; DestDir: "{app}\\claude-projects"' in inno
+    assert 'Filename: "{app}\\claude-projects"' in inno
+
+
+def test_a_project_without_its_instruction_file_fails_the_build(tmp_path: Path) -> None:
+    (tmp_path / "projects.json").write_text('[{"id": "x", "name": "X", "goal": "g", "file": "x.txt"}]', encoding="utf-8")
+    with pytest.raises(build.BuildError, match=r"x\.txt does not exist"):
+        build.load_projects(tmp_path)
+    (tmp_path / "projects.json").write_text('[{"id": "x"}]', encoding="utf-8")
+    with pytest.raises(build.BuildError, match="lacks"):
+        build.load_projects(tmp_path)
+    with pytest.raises(build.BuildError, match="Cannot read the Claude projects"):
+        build.load_projects(tmp_path / "nowhere")
 
 
 # --- Windows installer assets --------------------------------------------------------------------

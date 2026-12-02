@@ -12,20 +12,27 @@ This script only translates the extension settings into freecad-mcp's own option
 * the auth token goes through the environment, not argv, so it is not visible in
   the process list;
 * a default Windows FreeCAD install is not on PATH, so ``FreeCADCmd.exe`` is looked
-  up in the standard folders for ``execute_code_headless``.
+  up in the standard folders for ``execute_code_headless``;
+* the instructions of this fork's Claude projects (``projects/`` in the bundle) are added
+  as MCP prompts, which Claude Desktop lists under "Add from FreeCAD MCP". They are added
+  here and not in the server so that the upstream server module stays untouched.
 
 Standard library only: it must work before anything else is imported.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 import sys
 from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
 
 PREFIX = "FREECAD_MCP_BUNDLE_"
+PROJECTS_DIR = Path(__file__).resolve().parent.parent / "projects"
 
 
 def setting(env: Mapping[str, str], name: str) -> str:
@@ -77,6 +84,37 @@ def prepare(env: Mapping[str, str]) -> tuple[list[str], str]:
     return argv, setting(env, "AUTH_TOKEN")
 
 
+def load_projects(directory: Path = PROJECTS_DIR) -> list[dict[str, str]]:
+    """The Claude projects listed in ``projects.json``: id, name, goal, file and the instruction ``text``."""
+    entries = json.loads((directory / "projects.json").read_text(encoding="utf-8"))
+    return [{**entry, "text": (directory / entry["file"]).read_text(encoding="utf-8")} for entry in entries]
+
+
+def register_prompts(server: Any, directory: Path = PROJECTS_DIR) -> list[str]:
+    """Offer each project's instructions as an MCP prompt on ``server``; return the prompt names.
+
+    A problem with the project files must never keep the FreeCAD tools from starting, so it is
+    reported on stderr (stdout carries the MCP protocol) and the server runs without the prompts.
+    """
+    added: list[str] = []
+    try:
+        for project in load_projects(directory):
+            server.prompt(name=project["id"], title=project["name"], description=project["goal"])(_constant(project["text"]))
+            added.append(project["id"])
+    except Exception as error:  # noqa: BLE001 - see docstring
+        print(f"freecad-mcp: the Claude project prompts were not added: {error}", file=sys.stderr)
+    return added
+
+
+def _constant(text: str) -> Any:
+    """A no-argument function returning ``text`` (FastMCP turns every parameter into a prompt argument)."""
+
+    def prompt() -> str:
+        return text
+
+    return prompt
+
+
 def main() -> None:
     argv, token = prepare(os.environ)
     for key in [key for key in os.environ if key.startswith(PREFIX)]:
@@ -86,7 +124,9 @@ def main() -> None:
     sys.argv = ["freecad-mcp", *argv]
 
     from freecad_mcp.server import main as run_server
+    from freecad_mcp.server import mcp
 
+    register_prompts(mcp)
     run_server()
 
 

@@ -6,7 +6,9 @@
 ; and Claude Desktop and installs what is missing, installs the bundled MCP server wheel with
 ; `uv tool`, copies the addon into FreeCAD's Mod folder and can register the server
 ; with Claude Code and Claude Desktop, and puts a copy of the Claude Desktop extension (.mcpb)
-; in the user's Downloads folder. All heavy lifting lives in freecad-mcp-setup.ps1.
+; in the user's Downloads folder. It also installs the instruction files of this fork's Claude
+; projects (claude-projects\) for the user to paste into projects of their own: Claude keeps projects
+; in the user's account, so Setup cannot create them. All heavy lifting lives in freecad-mcp-setup.ps1.
 ;
 ; Silent install: Setup.exe /VERYSILENT /SUPPRESSMSGBOXES [/MODDIR="<FreeCAD Mod folder>"]
 ;                 [/INSTALLFREECAD=0] [/INSTALLCLAUDEDESKTOP=0] [/MERGETASKS="!claudecode,!claudedesktop"]
@@ -75,6 +77,8 @@ Name: "claudedesktop"; Description: "Add the FreeCAD MCP server to Claude Deskto
 Source: "{#StageDir}\addon\FreeCADMCP\*"; DestDir: "{app}\addon\FreeCADMCP"; Excludes: "__pycache__,*.pyc"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\{#WheelFile}"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "{#StageDir}\{#McpbFile}"; DestDir: "{app}\claude-desktop"; DestName: "FreeCAD-MCP.mcpb"; Flags: ignoreversion
+; Instruction files for Claude projects plus a README, laid out by build_installers.py. The uninstaller removes them.
+Source: "{#StageDir}\claude-projects\*"; DestDir: "{app}\claude-projects"; Flags: ignoreversion
 Source: "{#Helper}"; DestDir: "{app}\scripts"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 ; Extracted to {tmp} while Setup is still preparing (before {app} exists).
@@ -86,11 +90,13 @@ Root: HKCU; Subkey: "Software\FreeCAD MCP"; ValueType: string; ValueName: "Versi
 
 [Icons]
 Name: "{autoprograms}\{#AppName}\Add to Claude Desktop (.mcpb)"; Filename: "{app}\claude-desktop\FreeCAD-MCP.mcpb"
+Name: "{autoprograms}\{#AppName}\Claude project instructions"; Filename: "{app}\claude-projects"
 
 [Run]
 ; Offered only when Setup did not already add the server to Claude Desktop: having both would
 ; show two FreeCAD servers in Claude.
 Filename: "{app}\claude-desktop\FreeCAD-MCP.mcpb"; Description: "Add FreeCAD MCP to Claude Desktop now"; Flags: postinstall shellexec skipifsilent unchecked; Check: ExtensionOfferWanted
+Filename: "{app}\claude-projects"; Description: "Open the Claude project instructions (paste them into projects of your own)"; Flags: postinstall shellexec skipifsilent unchecked
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{localappdata}\FreeCAD MCP\logs"
@@ -506,6 +512,8 @@ begin
           '. Open it to install the extension instead of the server entry.' + #13#10#13#10
       else if BundleNote <> '' then
         Text := Text + BundleNote + #13#10#13#10;
+      Text := Text + 'Claude projects: ready-made FreeCAD modeling instructions are in ' + ExpandConstant('{app}\claude-projects') +
+        ' (Start menu: "Claude project instructions"). Claude keeps projects in your account, so create each project once and paste its instructions; README.txt there explains how.' + #13#10#13#10;
       Text := Text +
         'Next: (re)start FreeCAD, choose the "MCP Addon" workbench and click "Start RPC Server" in the "FreeCAD MCP" toolbar.';
     end
