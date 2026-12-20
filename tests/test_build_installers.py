@@ -287,7 +287,7 @@ def test_claude_project_files_are_complete_and_free_of_personal_paths() -> None:
 
 
 def test_claude_projects_are_offered_as_prompts_with_their_instructions() -> None:
-    from mcp.server.fastmcp import FastMCP
+    from freecad_mcp.server import FastMCP  # the class for the installed mcp version
 
     server = FastMCP("test")
     added = entry.register_prompts(server, PROJECTS)
@@ -306,7 +306,7 @@ def test_claude_projects_are_offered_as_prompts_with_their_instructions() -> Non
 
 def test_two_projects_keep_their_own_instructions() -> None:
     # Each prompt must return its own file, not the last one registered (late binding in a loop).
-    from mcp.server.fastmcp import FastMCP
+    from freecad_mcp.server import FastMCP  # the class for the installed mcp version
 
     server = FastMCP("test")
     entry.register_prompts(server, PROJECTS)
@@ -316,7 +316,7 @@ def test_two_projects_keep_their_own_instructions() -> None:
 
 
 def test_a_broken_project_folder_does_not_stop_the_server(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from mcp.server.fastmcp import FastMCP
+    from freecad_mcp.server import FastMCP  # the class for the installed mcp version
 
     server = FastMCP("test")
     assert entry.register_prompts(server, tmp_path) == []  # no projects.json

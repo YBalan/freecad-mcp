@@ -108,6 +108,26 @@
     {
       "name": "run_fem_analysis",
       "description": "Run CalculiX on an existing FEM analysis and return summary results."
+    },
+    {
+      "name": "create_spatial_comment",
+      "description": "Create spatial feedback anchored to the model or the current selection."
+    },
+    {
+      "name": "list_spatial_comments",
+      "description": "List spatial feedback comments for a document."
+    },
+    {
+      "name": "propose_spatial_comment_resolution",
+      "description": "Propose resolving a comment; the user confirms it in FreeCAD."
+    },
+    {
+      "name": "delete_spatial_comment",
+      "description": "Delete a spatial feedback comment."
+    },
+    {
+      "name": "get_current_selection_anchor",
+      "description": "Return the current selection as a reusable comment anchor."
     }
   ],
   "keywords": [
