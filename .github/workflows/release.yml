@@ -1,0 +1,75 @@
+name: release
+
+# When "test" passes on main (for example after "Sync fork -> Update branch"), build the Windows
+# installer and the Claude bundle and save them as a draft GitHub release, unless nothing that
+# ships has changed since the last release. Kept apart from test.yml, which upstream also edits.
+on:
+  workflow_run:
+    workflows: [test]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write # commit the installer/VERSION bump and create the release
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # event == 'push' keeps out pull requests, including ones from a fork's branch named main.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Look for unreleased changes
+        id: changes
+        shell: bash
+        run: |
+          last=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')
+          # A draft has no git tag yet, so compare with the commit the release targets.
+          commit=""
+          if [ -n "$last" ]; then
+            commit=$(gh release view "$last" --json targetCommitish --jq .targetCommitish)
+          fi
+          if [ -n "$commit" ] && git diff --quiet "$commit" HEAD -- src addon installer pyproject.toml; then
+            echo "Nothing that ships has changed since $last; no release."
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: astral-sh/setup-uv@v6
+        if: steps.changes.outputs.release == 'true'
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      # FreeCADMCP.iss needs Inno Setup 6.7 or newer (RedirectionGuard), which the runner may not have.
+      - name: Install verified Inno Setup 6.7.3
+        if: steps.changes.outputs.release == 'true'
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe' -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash.ToLower() -ne '9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732') { throw 'Inno Setup checksum mismatch' }
+          $install = Join-Path $env:RUNNER_TEMP 'InnoSetup'
+          $arguments = '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$install`""
+          $done = Start-Process $setup -ArgumentList $arguments -Wait -PassThru
+          if ($done.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($done.ExitCode)" }
+          "ISCC=$(Join-Path $install 'ISCC.exe')" >> $env:GITHUB_ENV
+      - name: Build and create the draft release
+        if: steps.changes.outputs.release == 'true'
+        shell: bash
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          uv run --locked python scripts/create_release.py --mode draft --yes
