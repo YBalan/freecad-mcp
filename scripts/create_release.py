@@ -20,6 +20,10 @@ version the revision starts again at 1.
     next      the next revision (installer/VERSION is committed and pushed first), then release
     replace   delete the existing release and tag of the current version, then create it again
 
+When upstream commits have arrived since the last published release, they are listed in the
+release notes and on a page of the Windows installer (not with --no-build, which builds nothing).
+--dry-run prints the list, and how many upstream commits are not merged yet.
+
 The release files are built by this script, after any bump, so they carry the released version.
 Pass --no-build to use files you already built.
 """
@@ -52,6 +56,8 @@ from build_installers import main as build_installers_main  # noqa: E402
 MODES = ("draft", "publish", "prerelease")
 RELEASE_AS = ("auto", "current", "next", "replace")
 MAX_VERSION_SEARCH = 100
+UPSTREAM_URL = "https://github.com/neka-nat/freecad-mcp"
+MAX_LISTED_CHANGES = 50
 
 
 class ReleaseError(RuntimeError):
@@ -87,6 +93,35 @@ class Plan:
         return f"v{self.version}"
 
 
+@dataclass(frozen=True)
+class WhatsNew:
+    """Upstream commits since the previous release."""
+
+    since: str  # tag of the previous release
+    changes: tuple[tuple[str, str], ...]  # (commit, subject) included in this release, newest first
+    pending: int  # upstream commits that are not merged into this checkout
+
+    def markdown(self) -> str:
+        if not self.changes:
+            return ""
+        # Subjects are upstream's text: as code, their #123 and @name neither link nor notify anyone.
+        lines = [
+            f"- `{subject.replace('`', chr(39))}` ([{sha}]({UPSTREAM_URL}/commit/{sha}))"
+            for sha, subject in self.changes[:MAX_LISTED_CHANGES]
+        ]
+        return f"### New from upstream since {self.since}\n\n" + "\n".join(lines + self._rest()) + "\n\n"
+
+    def text(self) -> str:
+        if not self.changes:
+            return ""
+        lines = [f"- {subject}" for _, subject in self.changes[:MAX_LISTED_CHANGES]]
+        return f"New from upstream freecad-mcp since {self.since}:\n\n" + "\n".join(lines + self._rest()) + "\n"
+
+    def _rest(self) -> list[str]:
+        more = len(self.changes) - MAX_LISTED_CHANGES
+        return [f"- and {more} more"] if more > 0 else []
+
+
 def run_capture(command: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120
@@ -117,7 +152,9 @@ def sha256_of(path: Path) -> str:
     return digest.hexdigest()
 
 
-def release_notes(version: str, tag: str, repo: str, assets: list[Path], upstream_version: str = "") -> str:
+def release_notes(
+    version: str, tag: str, repo: str, assets: list[Path], upstream_version: str = "", whats_new: str = ""
+) -> str:
     checksums = "\n".join(f"{sha256_of(path)}  {path.name}" for path in assets)
     # The version is upstream's with this fork's revision added at the end.
     bundled = (
@@ -128,6 +165,7 @@ def release_notes(version: str, tag: str, repo: str, assets: list[Path], upstrea
     return (
         f"## FreeCAD MCP {version}\n\n"
         f"{bundled}"
+        f"{whats_new}"
         "| Download | Use |\n"
         "| --- | --- |\n"
         f"| `{installer_filename(version)}` | Windows installer. Checks and installs uv, Python 3.12+, FreeCAD and Claude Desktop, "
@@ -364,6 +402,48 @@ def delete_release(gh: str, tag: str, state: TagState) -> None:
         run_checked(["git", "tag", "-d", tag], f"Deleting local tag {tag}")
 
 
+# ---------------------------------------------------------------- what is new upstream
+
+def upstream_changes(gh: str, tag: str) -> WhatsNew | None:
+    """Upstream commits since the last published release other than ``tag``; None if unknown.
+
+    The list is extra information, so failing to get it warns and does not stop the release.
+    """
+    def output(command: list[str]) -> str:
+        done = run_capture(command)
+        if done.returncode != 0:
+            raise ReleaseError(f"{' '.join(command[1:3])} failed: {done.stderr.strip()}")
+        return done.stdout.strip()
+
+    try:
+        tags = output([gh, "release", "list", "--exclude-drafts", "--limit", "10",
+                       "--json", "tagName", "--jq", ".[].tagName"]).split()
+        since = next((name for name in tags if name != tag), "")
+        if not since:
+            return None
+        previous = output([gh, "release", "view", since, "--json", "targetCommitish", "--jq", ".targetCommitish"])
+        output(["git", "fetch", "--quiet", "--no-tags", f"{UPSTREAM_URL}.git", "main"])
+        tip = output(["git", "rev-parse", "FETCH_HEAD"])
+        merged = output(["git", "merge-base", "HEAD", tip])
+        log = output(["git", "log", "--no-merges", "--format=%h%x09%s", merged, f"^{previous}"])
+        pending = int(output(["git", "rev-list", "--count", "--no-merges", f"HEAD..{tip}"]))
+    except (ReleaseError, ValueError, subprocess.TimeoutExpired) as error:
+        print(f"warning: cannot list what is new upstream: {error}", file=sys.stderr)
+        return None
+    changes = tuple((sha, subject) for sha, _, subject in (line.partition("\t") for line in log.splitlines()))
+    return WhatsNew(since, changes, pending)
+
+
+def describe_changes(new: WhatsNew | None) -> None:
+    if new is None:
+        return
+    print(f"Upstream   : {len(new.changes)} new commit(s) since {new.since}")
+    for sha, subject in new.changes[:MAX_LISTED_CHANGES]:
+        print(f"             {sha} {subject}")
+    if new.pending:
+        print(f"Not merged : {new.pending} upstream commit(s) are not in this release")
+
+
 # ---------------------------------------------------------------- orchestration
 
 def repo_name(gh: str) -> str:
@@ -374,8 +454,9 @@ def repo_name(gh: str) -> str:
     return name
 
 
-def build_artifacts() -> None:
-    if build_installers_main(["windows"]) != 0:
+def build_artifacts(whats_new: Path | None = None) -> None:
+    extra = ["--whats-new", str(whats_new)] if whats_new else []
+    if build_installers_main(["windows", *extra]) != 0:
         raise ReleaseError("Building the release files failed (see above).")
 
 
@@ -468,6 +549,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Asset      : {path.name} ({path.stat().st_size / 1024:.0f} kB)")
             else:
                 print("Assets     : will be built")
+            describe_changes(upstream_changes(gh, plan.tag))
             print("Dry run: nothing was changed.")
             return 0
 
@@ -476,8 +558,16 @@ def main(argv: list[str] | None = None) -> int:
         if plan.bump:
             pushed_to = bump_commit_push(plan.version)
             print(f"Committed the version bump and pushed it to {pushed_to}")
+        new = upstream_changes(gh, plan.tag)
+        describe_changes(new)
         if not args.no_build:
-            build_artifacts()
+            whats_new_file: Path | None = None
+            if new and new.changes:
+                whats_new_file = BUILD_DIR / f"whats-new-{plan.tag}.txt"
+                whats_new_file.parent.mkdir(parents=True, exist_ok=True)
+                # Inno Setup needs the BOM to read the file as UTF-8.
+                whats_new_file.write_text(new.text(), encoding="utf-8-sig")
+            build_artifacts(whats_new_file)
         assets = release_assets(plan.version)
         sha = check_git(args.allow_dirty)
         if plan.replace is not None:
@@ -489,7 +579,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Asset      : {path.name} ({path.stat().st_size / 1024:.0f} kB)")
         notes_file = BUILD_DIR / f"release-notes-{plan.tag}.md"
         notes_file.parent.mkdir(parents=True, exist_ok=True)
-        notes_file.write_text(release_notes(plan.version, plan.tag, repo, assets, package_version()), encoding="utf-8")
+        notes_file.write_text(release_notes(plan.version, plan.tag, repo, assets, package_version(), new.markdown() if new else ""), encoding="utf-8")
         command = release_command(gh, plan.tag, sha, f"FreeCAD MCP {plan.tag}", notes_file, assets, args.mode, latest)
         print("+", " ".join(command), flush=True)
         created = subprocess.run(command, cwd=ROOT)

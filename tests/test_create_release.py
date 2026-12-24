@@ -153,7 +153,8 @@ class Flow:
         monkeypatch.setattr(release, "release_assets", lambda version: fake_assets(tmp_path, version))
         monkeypatch.setattr(release, "repo_name", lambda gh: "owner/repo")
         monkeypatch.setattr(release, "BUILD_DIR", tmp_path)
-        monkeypatch.setattr(release, "build_artifacts", lambda: calls.append("build"))
+        monkeypatch.setattr(release, "build_artifacts", lambda whats_new=None: calls.append("build"))
+        monkeypatch.setattr(release, "upstream_changes", lambda gh, tag: None)
         monkeypatch.setattr(release, "bump_commit_push", lambda version: calls.append(f"bump {version}") or f"origin/{branch}")
         monkeypatch.setattr(release, "delete_release", lambda gh, tag, state: calls.append(f"delete {tag}"))
         monkeypatch.setattr(release, "check_release_absent", lambda gh, tag: None)
@@ -462,7 +463,7 @@ def test_replace_deletes_only_after_a_successful_build_and_just_before_creating(
 
     # A failing build must leave the existing release alone.
     flow.calls.clear()
-    monkeypatch.setattr(release, "build_artifacts", lambda: (_ for _ in ()).throw(release.ReleaseError("build broke")))
+    monkeypatch.setattr(release, "build_artifacts", lambda whats_new=None: (_ for _ in ()).throw(release.ReleaseError("build broke")))
     assert release.main(["--release-as", "replace", "--yes"]) == 1
     assert flow.steps == []
 
@@ -504,3 +505,31 @@ def test_a_bump_cannot_reuse_files_built_for_the_old_version(monkeypatch: pytest
     flow = Flow(monkeypatch, tmp_path, taken=("v1.2.3",))
     assert release.main(["--no-build", "--yes"]) == 1
     assert "--no-build" in capsys.readouterr().err and flow.steps == []
+
+
+# --- what is new upstream -------------------------------------------------------------------------
+
+def test_upstream_commits_reach_the_notes_and_the_installer(monkeypatch: pytest.MonkeyPatch) -> None:
+    script_git(monkeypatch, {
+        ("release", "list"): completed("v1.2.3\nv1.2.2\n"),
+        ("release", "view"): completed("oldsha\n"),
+        ("fetch",): completed(""),
+        ("rev-parse",): completed("tip\n"),
+        ("merge-base",): completed("base\n"),
+        ("log",): completed("abc1234\tfix: `x` for @someone (#5)\n"),
+        ("rev-list",): completed("2\n"),
+    })
+    new = release.upstream_changes("gh", "v1.2.3")
+    assert new is not None and new.since == "v1.2.2" and new.pending == 2
+    assert "- `fix: 'x' for @someone (#5)` ([abc1234](" in new.markdown()
+    assert "- fix: `x` for @someone (#5)" in new.text()
+
+
+def test_nothing_new_upstream_adds_nothing() -> None:
+    new = release.WhatsNew("v1.2.2", (), 0)
+    assert new.markdown() == "" and new.text() == ""
+
+
+def test_failing_to_list_upstream_does_not_stop_the_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    script_git(monkeypatch, {("release", "list"): completed("", 1, "HTTP 502")})
+    assert release.upstream_changes("gh", "v1.2.3") is None

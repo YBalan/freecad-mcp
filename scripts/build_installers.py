@@ -303,7 +303,8 @@ def find_iscc(explicit: str | None = None) -> Path:
 
 
 def build_windows_installer(
-    version: str, wheel: Path, mcpb: Path, output_dir: Path = DIST_DIR, iscc: str | None = None
+    version: str, wheel: Path, mcpb: Path, output_dir: Path = DIST_DIR, iscc: str | None = None,
+    whats_new: Path | None = None,
 ) -> Path:
     compiler = find_iscc(iscc)
     stage = BUILD_DIR / "windows"
@@ -314,6 +315,10 @@ def build_windows_installer(
     shutil.copy2(mcpb, stage / mcpb.name)
     stage_addon(stage / "addon" / "FreeCADMCP", version)
     stage_claude_projects(stage / "claude-projects")
+    extra: list[str] = []
+    if whats_new:
+        shutil.copy2(whats_new, stage / "whats-new.txt")
+        extra.append("/DWhatsNewFile=whats-new.txt")
     output_dir.mkdir(parents=True, exist_ok=True)
     run(
         [
@@ -322,6 +327,7 @@ def build_windows_installer(
             f"/DStageDir={stage}",
             f"/DWheelFile={wheel.name}",
             f"/DMcpbFile={mcpb.name}",
+            *extra,
             f"/O{output_dir}",
             str(INNO_SCRIPT),
         ]
@@ -339,6 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=DIST_DIR, help="where to write artifacts (default: dist)")
     parser.add_argument("--iscc", help="path to ISCC.exe (default: auto-detect)")
     parser.add_argument("--validate", action="store_true", help="validate the manifest with the mcpb CLI (needs Node.js and network)")
+    parser.add_argument("--whats-new", type=Path, help="UTF-8 text the Windows installer shows before installing")
     args = parser.parse_args(argv)
     output_dir = args.output_dir.resolve()
     try:
@@ -351,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         wheel = build_wheel(version, BUILD_DIR / "wheel")
         mcpb = build_mcpb(version, wheel, output_dir, args.validate)
         if args.target in ("windows", "all"):
-            build_windows_installer(version, wheel, mcpb, output_dir, args.iscc)
+            build_windows_installer(version, wheel, mcpb, output_dir, args.iscc, args.whats_new)
     except (BuildError, OSError, ValueError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
