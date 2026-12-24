@@ -61,6 +61,10 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 LicenseFile=..\..\LICENSE
+; What is new upstream, when create_release.py has a list; shown as a page before installing.
+#ifdef WhatsNewFile
+InfoBeforeFile={#StageDir}\{#WhatsNewFile}
+#endif
 UninstallDisplayName={#AppName}
 CloseApplications=no
 
