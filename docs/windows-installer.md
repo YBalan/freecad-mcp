@@ -289,10 +289,12 @@ latest-release link. `--no-latest` keeps a release from taking the mark and `--l
 forces it. A draft is marked when you publish it. `--dry-run` prints the branch, the
 version change and what would be deleted.
 
-**What's new.** When upstream commits have arrived since the last published release,
-the release notes list them and the Windows installer shows the same list on a page
-before installing. `--dry-run` prints the list and how many upstream commits are not
-merged yet. If the list cannot be fetched, the script warns and releases without it.
+**What's new.** The release notes list the commits since the last published release,
+upstream's and this fork's own separately, and the Windows installer shows the same
+lists on a page before installing. A new upstream version brings upstream's commits;
+a release of your own revision lists what you added. `--dry-run` prints both lists and
+how many upstream commits are not merged yet. If they cannot be fetched, the script
+warns and releases without them.
 
 ### Staying in sync with upstream
 
