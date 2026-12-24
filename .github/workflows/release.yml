@@ -1,7 +1,7 @@
 name: release
 
 # When "test" passes on main (for example after "Sync fork -> Update branch"), build the Windows
-# installer and the Claude bundle and save them as a draft GitHub release, unless nothing that
+# installer and the Claude bundle and publish them as the latest GitHub release, unless nothing that
 # ships has changed since the last release. Kept apart from test.yml, which upstream also edits.
 on:
   workflow_run:
@@ -38,7 +38,7 @@ jobs:
         shell: bash
         run: |
           last=$(gh release list --limit 1 --json tagName --jq '.[0].tagName // ""')
-          # A draft has no git tag yet, so compare with the commit the release targets.
+          # Compare with the commit the release targets; a draft made by hand has no git tag yet.
           commit=""
           if [ -n "$last" ]; then
             commit=$(gh release view "$last" --json targetCommitish --jq .targetCommitish)
@@ -66,10 +66,10 @@ jobs:
           $done = Start-Process $setup -ArgumentList $arguments -Wait -PassThru
           if ($done.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($done.ExitCode)" }
           "ISCC=$(Join-Path $install 'ISCC.exe')" >> $env:GITHUB_ENV
-      - name: Build and create the draft release
+      - name: Build and publish the release
         if: steps.changes.outputs.release == 'true'
         shell: bash
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          uv run --locked python scripts/create_release.py --mode draft --yes
+          uv run --locked python scripts/create_release.py --mode publish --latest --yes
