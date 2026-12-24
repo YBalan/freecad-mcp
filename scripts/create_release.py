@@ -20,9 +20,9 @@ version the revision starts again at 1.
     next      the next revision (installer/VERSION is committed and pushed first), then release
     replace   delete the existing release and tag of the current version, then create it again
 
-When upstream commits have arrived since the last published release, they are listed in the
-release notes and on a page of the Windows installer (not with --no-build, which builds nothing).
---dry-run prints the list, and how many upstream commits are not merged yet.
+The release notes and a page of the Windows installer list the commits since the last published
+release, upstream's and this fork's own separately (no installer page with --no-build, which
+builds nothing). --dry-run prints both lists, and how many upstream commits are not merged yet.
 
 The release files are built by this script, after any bump, so they carry the released version.
 Pass --no-build to use files you already built.
@@ -95,30 +95,45 @@ class Plan:
 
 @dataclass(frozen=True)
 class WhatsNew:
-    """Upstream commits since the previous release."""
+    """Commits since the previous release, as (commit, subject) pairs, newest first."""
 
     since: str  # tag of the previous release
-    changes: tuple[tuple[str, str], ...]  # (commit, subject) included in this release, newest first
+    upstream: tuple[tuple[str, str], ...]  # upstream's commits included in this release
+    fork: tuple[tuple[str, str], ...]  # this fork's own commits
     pending: int  # upstream commits that are not merged into this checkout
 
-    def markdown(self) -> str:
-        if not self.changes:
-            return ""
-        # Subjects are upstream's text: as code, their #123 and @name neither link nor notify anyone.
-        lines = [
-            f"- `{subject.replace('`', chr(39))}` ([{sha}]({UPSTREAM_URL}/commit/{sha}))"
-            for sha, subject in self.changes[:MAX_LISTED_CHANGES]
+    def __bool__(self) -> bool:
+        return bool(self.upstream or self.fork)
+
+    def sections(self, repo: str) -> list[tuple[str, str, tuple[tuple[str, str], ...]]]:
+        """(heading, repository URL, commits) for each list that has something in it."""
+        sections = [
+            (f"New from upstream freecad-mcp since {self.since}", UPSTREAM_URL, self.upstream),
+            (f"Changes in this fork since {self.since}", f"https://github.com/{repo}", self.fork),
         ]
-        return f"### New from upstream since {self.since}\n\n" + "\n".join(lines + self._rest()) + "\n\n"
+        return [section for section in sections if section[2]]
 
-    def text(self) -> str:
-        if not self.changes:
-            return ""
-        lines = [f"- {subject}" for _, subject in self.changes[:MAX_LISTED_CHANGES]]
-        return f"New from upstream freecad-mcp since {self.since}:\n\n" + "\n".join(lines + self._rest()) + "\n"
+    def markdown(self, repo: str) -> str:
+        text = ""
+        for heading, url, commits in self.sections(repo):
+            # Subjects are free text: as code, their #123 and @name neither link nor notify anyone.
+            lines = [
+                f"- `{subject.replace('`', chr(39))}` ([{sha}]({url}/commit/{sha}))"
+                for sha, subject in commits[:MAX_LISTED_CHANGES]
+            ]
+            text += f"### {heading}\n\n" + "\n".join(lines + self._rest(commits)) + "\n\n"
+        return text
 
-    def _rest(self) -> list[str]:
-        more = len(self.changes) - MAX_LISTED_CHANGES
+    def text(self, repo: str) -> str:
+        parts = []
+        for heading, _, commits in self.sections(repo):
+            lines = [f"- {subject}" for _, subject in commits[:MAX_LISTED_CHANGES]]
+            parts.append(f"{heading}:\n\n" + "\n".join(lines + self._rest(commits)) + "\n")
+        return "\n".join(parts)
+
+    @staticmethod
+    def _rest(commits: tuple[tuple[str, str], ...]) -> list[str]:
+        more = len(commits) - MAX_LISTED_CHANGES
         return [f"- and {more} more"] if more > 0 else []
 
 
@@ -402,18 +417,24 @@ def delete_release(gh: str, tag: str, state: TagState) -> None:
         run_checked(["git", "tag", "-d", tag], f"Deleting local tag {tag}")
 
 
-# ---------------------------------------------------------------- what is new upstream
+# ---------------------------------------------------------------- what is new
 
-def upstream_changes(gh: str, tag: str) -> WhatsNew | None:
-    """Upstream commits since the last published release other than ``tag``; None if unknown.
+def whats_new(gh: str, tag: str) -> WhatsNew | None:
+    """Commits since the last published release other than ``tag``; None if unknown.
 
-    The list is extra information, so failing to get it warns and does not stop the release.
+    The lists are extra information, so failing to get them warns and does not stop the release.
     """
     def output(command: list[str]) -> str:
         done = run_capture(command)
         if done.returncode != 0:
             raise ReleaseError(f"{' '.join(command[1:3])} failed: {done.stderr.strip()}")
         return done.stdout.strip()
+
+    def commits(*revisions: str) -> tuple[tuple[str, str], ...]:
+        log = output(["git", "log", "--no-merges", "--format=%h%x09%s", *revisions])
+        pairs = (line.partition("\t") for line in log.splitlines())
+        # The version bump this script commits says nothing about what changed.
+        return tuple((sha, subject) for sha, _, subject in pairs if not subject.startswith("chore: release v"))
 
     try:
         tags = output([gh, "release", "list", "--exclude-drafts", "--limit", "10",
@@ -425,21 +446,22 @@ def upstream_changes(gh: str, tag: str) -> WhatsNew | None:
         output(["git", "fetch", "--quiet", "--no-tags", f"{UPSTREAM_URL}.git", "main"])
         tip = output(["git", "rev-parse", "FETCH_HEAD"])
         merged = output(["git", "merge-base", "HEAD", tip])
-        log = output(["git", "log", "--no-merges", "--format=%h%x09%s", merged, f"^{previous}"])
+        upstream = commits(merged, f"^{previous}")
+        fork = commits("HEAD", f"^{previous}", f"^{tip}")
         pending = int(output(["git", "rev-list", "--count", "--no-merges", f"HEAD..{tip}"]))
     except (ReleaseError, ValueError, subprocess.TimeoutExpired) as error:
-        print(f"warning: cannot list what is new upstream: {error}", file=sys.stderr)
+        print(f"warning: cannot list what is new: {error}", file=sys.stderr)
         return None
-    changes = tuple((sha, subject) for sha, _, subject in (line.partition("\t") for line in log.splitlines()))
-    return WhatsNew(since, changes, pending)
+    return WhatsNew(since, upstream, fork, pending)
 
 
 def describe_changes(new: WhatsNew | None) -> None:
     if new is None:
         return
-    print(f"Upstream   : {len(new.changes)} new commit(s) since {new.since}")
-    for sha, subject in new.changes[:MAX_LISTED_CHANGES]:
-        print(f"             {sha} {subject}")
+    for label, commits in (("Upstream", new.upstream), ("This fork", new.fork)):
+        print(f"{label:<11}: {len(commits)} new commit(s) since {new.since}")
+        for sha, subject in commits[:MAX_LISTED_CHANGES]:
+            print(f"             {sha} {subject}")
     if new.pending:
         print(f"Not merged : {new.pending} upstream commit(s) are not in this release")
 
@@ -549,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"Asset      : {path.name} ({path.stat().st_size / 1024:.0f} kB)")
             else:
                 print("Assets     : will be built")
-            describe_changes(upstream_changes(gh, plan.tag))
+            describe_changes(whats_new(gh, plan.tag))
             print("Dry run: nothing was changed.")
             return 0
 
@@ -558,15 +580,15 @@ def main(argv: list[str] | None = None) -> int:
         if plan.bump:
             pushed_to = bump_commit_push(plan.version)
             print(f"Committed the version bump and pushed it to {pushed_to}")
-        new = upstream_changes(gh, plan.tag)
+        new = whats_new(gh, plan.tag)
         describe_changes(new)
         if not args.no_build:
             whats_new_file: Path | None = None
-            if new and new.changes:
+            if new:
                 whats_new_file = BUILD_DIR / f"whats-new-{plan.tag}.txt"
                 whats_new_file.parent.mkdir(parents=True, exist_ok=True)
                 # Inno Setup needs the BOM to read the file as UTF-8.
-                whats_new_file.write_text(new.text(), encoding="utf-8-sig")
+                whats_new_file.write_text(new.text(repo), encoding="utf-8-sig")
             build_artifacts(whats_new_file)
         assets = release_assets(plan.version)
         sha = check_git(args.allow_dirty)
@@ -579,7 +601,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Asset      : {path.name} ({path.stat().st_size / 1024:.0f} kB)")
         notes_file = BUILD_DIR / f"release-notes-{plan.tag}.md"
         notes_file.parent.mkdir(parents=True, exist_ok=True)
-        notes_file.write_text(release_notes(plan.version, plan.tag, repo, assets, package_version(), new.markdown() if new else ""), encoding="utf-8")
+        notes_file.write_text(release_notes(plan.version, plan.tag, repo, assets, package_version(), new.markdown(repo) if new else ""), encoding="utf-8")
         command = release_command(gh, plan.tag, sha, f"FreeCAD MCP {plan.tag}", notes_file, assets, args.mode, latest)
         print("+", " ".join(command), flush=True)
         created = subprocess.run(command, cwd=ROOT)
